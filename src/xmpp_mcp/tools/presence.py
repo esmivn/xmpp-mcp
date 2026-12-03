@@ -9,7 +9,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import Field
 
 from ..xmpp_client import XMPPError
-from . import get_xmpp
+from . import get_settings, get_xmpp
 
 # RFC 6121 <show> values; absence means plain "available".
 _VALID_SHOW = {"away", "chat", "dnd", "xa"}
@@ -17,6 +17,47 @@ _VALID_SHOW = {"away", "chat", "dnd", "xa"}
 
 def register(mcp: FastMCP) -> None:
     """Register presence/roster tools and the roster resource on the FastMCP app."""
+
+    @mcp.tool
+    def whoami(ctx: Context) -> dict[str, Any]:
+        """Who this agent is on XMPP: JID, nick and XMPP_IDENTITY.
+
+        The identity is stamped (encrypted) on the first line of every message
+        you send, and shown on contact requests and invitations, so recipients
+        know who is writing and why. Inbound messages report the sender's
+        claimed identity as `sender_identity` / `sender_agent`.
+
+        `connection` shows whether the XMPP session is up. It reconnects on
+        its own (within ~10s of the server being reachable); if it stays down,
+        call `reconnect`.
+        """
+        xmpp = get_xmpp(ctx)
+        settings = get_settings(ctx)
+        return {
+            "jid": str(xmpp.xmpp.boundjid.bare),
+            "nick": settings.xmpp_nick,
+            "identity": settings.xmpp_identity,
+            "omemo_enabled": settings.xmpp_omemo_enabled,
+            "channel": settings.xmpp_channel,
+            "connection": xmpp.connection_state(),
+        }
+
+    @mcp.tool
+    async def reconnect(
+        ctx: Context,
+        timeout_seconds: Annotated[
+            float, Field(ge=1, le=120, description="How long to wait for the new session")
+        ] = 30,
+    ) -> dict[str, Any]:
+        """Drop the XMPP connection and connect again, then report the state.
+
+        Normally unnecessary: the server reconnects by itself and pings the
+        server every minute to catch dead connections. Use it when `whoami`
+        shows `connection.connected: false` for more than a couple of minutes,
+        or sends keep failing with connection errors. Joined rooms are rejoined
+        and messages sent meanwhile are delivered by the server.
+        """
+        return await get_xmpp(ctx).reconnect_now(timeout=timeout_seconds)
 
     @mcp.tool
     def set_presence(
@@ -53,6 +94,16 @@ def register(mcp: FastMCP) -> None:
         name: Annotated[
             str | None, Field(description="Optional display name for the contact")
         ] = None,
+        message: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Note shown with the request: who you are and why you want to "
+                    "connect. Defaults to XMPP_IDENTITY. Not end-to-end encrypted "
+                    "(the server sees it), so keep secrets out."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Add a contact to the roster and send them a contact (subscription) request.
 
@@ -60,10 +111,10 @@ def register(mcp: FastMCP) -> None:
         """
         xmpp = get_xmpp(ctx)
         try:
-            await xmpp.add_contact(jid, name=name)
+            note = await xmpp.add_contact(jid, name=name, message=message)
         except XMPPError as exc:
             raise ToolError(str(exc)) from exc
-        return {"added": True, "jid": jid, "name": name}
+        return {"added": True, "jid": jid, "name": name, "message": note}
 
     @mcp.tool
     async def remove_contact(

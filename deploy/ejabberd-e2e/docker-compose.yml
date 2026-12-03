@@ -9,7 +9,15 @@ services:
   ejabberd:
     image: ghcr.io/processone/ejabberd:26.09.1
     container_name: xmpp-mcp-omemo-ejabberd
-    restart: unless-stopped
+    # "always": also comes back after a daemon restart / reboot even if it had
+    # been stopped by hand. Boot-order races with a VPN bind address are
+    # covered by ensure-up.sh (systemd timer installed by deploy.py).
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     ports:
       - "${BIND_IP:-127.0.0.1}:5222:5222"   # c2s, STARTTLS required
       - "${BIND_IP:-127.0.0.1}:5223:5223"   # c2s, direct TLS

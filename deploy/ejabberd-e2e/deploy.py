@@ -13,6 +13,12 @@ What it does (idempotent — safe to re-run):
    ``server.pem`` to ``--remote-dir`` on the host and runs ``docker compose up``.
 4. Waits for ejabberd to report healthy and registers / re-passwords every
    account.
+5. Installs a watchdog (``ensure-up.sh``) that runs at boot and every 2 minutes:
+   a systemd timer when passwordless ``sudo`` is available, otherwise the
+   user's crontab. It waits for the bind address (e.g. a WireGuard IP that
+   comes up after Docker at boot), starts the container if it isn't running
+   and restarts it when its healthcheck says unhealthy. Skip with
+   ``--no-watchdog``.
 
 Usage::
 
@@ -22,6 +28,7 @@ Usage::
 
 Tear down (on the host)::
 
+    sudo systemctl disable --now xmpp-mcp-omemo-ensure.timer   # or: crontab -e
     cd ~/xmpp-mcp-omemo && docker compose down -v
 """
 
@@ -203,6 +210,53 @@ class Remote:
         )
 
 
+WATCHDOG_UNIT = "xmpp-mcp-omemo-ensure"
+CRON_MARK = "# xmpp-mcp-omemo watchdog"
+
+
+def install_watchdog(remote: Remote, remote_dir: str) -> str:
+    """Run ensure-up.sh at boot and every 2 minutes (systemd timer, else cron)."""
+    home = remote.run("printf %s \"$HOME\"").stdout.strip()
+    user = remote.run("id -un").stdout.strip()
+    script = f"{home}/{remote_dir}/ensure-up.sh"
+    if remote.run("sudo -n true", check=False).returncode == 0:
+        service = (
+            "[Unit]\n"
+            "Description=Keep the xmpp-mcp ejabberd container up\n"
+            "Wants=network-online.target\n"
+            "After=network-online.target docker.service\n"
+            "Requires=docker.service\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"User={user}\n"
+            f"ExecStart={script}\n"
+            "TimeoutStartSec=15min\n"
+        )
+        timer = (
+            "[Unit]\n"
+            "Description=Run xmpp-mcp ejabberd watchdog at boot and every 2 minutes\n\n"
+            "[Timer]\n"
+            "OnBootSec=20s\n"
+            "OnUnitActiveSec=2min\n"
+            "AccuracySec=10s\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+        )
+        q = shlex.quote
+        for suffix, text in (("service", service), ("timer", timer)):
+            remote.run(
+                f"printf %s {q(text)} | sudo -n tee /etc/systemd/system/{WATCHDOG_UNIT}.{suffix} >/dev/null"
+            )
+        remote.run(f"sudo -n systemctl daemon-reload && sudo -n systemctl enable --now {WATCHDOG_UNIT}.timer")
+        return f"systemd timer {WATCHDOG_UNIT}.timer enabled (boot + every 2 min)"
+    lines = [f"@reboot {script} {CRON_MARK}", f"*/2 * * * * {script} {CRON_MARK}"]
+    new = "\n".join(lines)
+    remote.run(
+        f"(crontab -l 2>/dev/null | grep -v {shlex.quote(CRON_MARK)}; printf '%s\\n' {shlex.quote(new)}) | crontab -"
+    )
+    return "no passwordless sudo: installed @reboot + */2 entries in the user crontab"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ssh", required=True, help="user@host of the Docker host")
@@ -211,6 +265,7 @@ def main() -> None:
     ap.add_argument("--bind-ip", default=None, help="Host IP to publish 5222/5223 on (default: resolve --domain)")
     ap.add_argument("--remote-dir", default="xmpp-mcp-omemo", help="Directory on the host (relative to $HOME)")
     ap.add_argument("--accounts", default=",".join(DEFAULT_ACCOUNTS), help="Comma-separated account names")
+    ap.add_argument("--no-watchdog", action="store_true", help="Don't install the boot/health watchdog")
     args = ap.parse_args()
 
     bind_ip = args.bind_ip or socket.gethostbyname(args.domain)
@@ -220,13 +275,13 @@ def main() -> None:
     SECRETS.mkdir(exist_ok=True)
     (SECRETS / ".gitignore").write_text("*\n")
 
-    print("[1/5] certificates")
+    print("[1/6] certificates")
     ensure_certs(args.domain)
-    print("[2/5] accounts + client env files")
+    print("[2/6] accounts + client env files")
     accounts = ensure_accounts(names)
     write_env_files(args.domain, accounts)
 
-    print(f"[3/5] copying bundle to {args.ssh}:~/{args.remote_dir}")
+    print(f"[3/6] copying bundle to {args.ssh}:~/{args.remote_dir}")
     remote = Remote(args.ssh, args.ssh_key)
     rdir = shlex.quote(args.remote_dir)
     remote.run(f"mkdir -p {rdir}")
@@ -236,11 +291,13 @@ def main() -> None:
     remote.put(rendered, f"{args.remote_dir}/ejabberd.yml")
     remote.put(SECRETS / "server.pem", f"{args.remote_dir}/server.pem")
     remote.put(SECRETS / "ca.pem", f"{args.remote_dir}/lab-ca.pem")
+    remote.put(HERE / "ensure-up.sh", f"{args.remote_dir}/ensure-up.sh")
+    remote.run(f"chmod 755 {rdir}/ensure-up.sh")
     # The container runs as uid 9000 (ejabberd); the cert must be readable by it.
     remote.run(f"cd {rdir} && chmod 644 ejabberd.yml docker-compose.yml lab-ca.pem && chmod 644 server.pem")
     remote.run(f"cd {rdir} && printf 'BIND_IP=%s\\n' {shlex.quote(bind_ip)} > .env")
 
-    print("[4/5] docker compose up -d")
+    print("[4/6] docker compose up -d")
     remote.run(f"cd {rdir} && docker compose up -d --force-recreate")
     deadline = time.monotonic() + 180
     while True:
@@ -255,7 +312,7 @@ def main() -> None:
             raise SystemExit(f"ejabberd never became healthy:\n{logs.stdout}{logs.stderr}")
         time.sleep(3)
 
-    print("[5/5] registering accounts")
+    print("[5/6] registering accounts")
     for name, password in accounts.items():
         ctl = "docker exec xmpp-mcp-omemo-ejabberd ejabberdctl"
         q = shlex.quote
@@ -268,6 +325,10 @@ def main() -> None:
             print(f"      + {name}@{args.domain}")
         else:
             raise SystemExit(f"register {name} failed: {r.stdout}{r.stderr}")
+
+    if not args.no_watchdog:
+        print("[6/6] boot + health watchdog")
+        print("      " + install_watchdog(remote, args.remote_dir))
 
     print()
     print(f"ejabberd is up on {args.domain} ({bind_ip}:5222, STARTTLS required)")

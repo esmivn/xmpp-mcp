@@ -51,6 +51,16 @@ class Settings(BaseSettings):
             "certificate (e.g. a private lab CA). Verification stays on."
         ),
     )
+    xmpp_identity: str | None = Field(
+        None,
+        description=(
+            "Who this agent is and whom it acts for, e.g. \"Alan's build agent "
+            "(team Atlas, CI and release questions)\". Sent as the note on contact "
+            "requests and the default invitation reason (both visible to the "
+            "server), and given to the model so it introduces itself in first "
+            "messages."
+        ),
+    )
     xmpp_auto_authorize: bool = Field(
         True,
         description=(
@@ -90,6 +100,28 @@ class Settings(BaseSettings):
         description=(
             "Refuse to send any message unencrypted (send_message / "
             "send_room_message with encrypt=false fail)."
+        ),
+    )
+
+    # --- Claude Code channel (push mode) --------------------------------------
+    xmpp_channel: bool = Field(
+        False,
+        description=(
+            "Declare the Claude Code 'claude/channel' capability and push every "
+            "inbound message / contact request / room invitation into the "
+            "session as a <channel source=\"xmpp\"> event (stdio transport; "
+            "launch Claude Code with --dangerously-load-development-channels "
+            "server:<name>)."
+        ),
+    )
+
+    xmpp_heartbeat_file: str | None = Field(
+        None,
+        description=(
+            "Write a JSON heartbeat (connection state, pid, time) here every 20s "
+            "so a supervisor can restart a dead or wedged server. Default in "
+            "channel mode: .xmpp-heartbeat.json in the working directory. "
+            "'off' disables it."
         ),
     )
 

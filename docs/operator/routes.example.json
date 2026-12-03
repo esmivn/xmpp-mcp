@@ -1,0 +1,7 @@
+{
+  "threads": {},
+  "topics": {
+    "billing": "invoices, payments, refunds, pricing",
+    "infra": "servers, databases, deployments, incidents, outages"
+  }
+}

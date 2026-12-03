@@ -33,6 +33,12 @@ src/xmpp_mcp/
   mam.py                 # MAMClient — XEP-0313 archive queries (xfail on this lab,
                          #   see gotcha #16)
   openfire_admin.py      # Openfire REST API client (httpx)
+  identity.py            # XMPP_IDENTITY "[from: who | agent]" body header:
+                         #   stamp on send, parse → sender_identity/agent
+  channel.py             # XMPP_CHANNEL: Claude Code channel push (wraps the
+                         #   stdio write stream; XMPPClient.add_listener feed)
+  heartbeat.py           # channel mode: .xmpp-heartbeat.json every 20s for the
+                         #   operator supervisor (start-operator.sh --ensure)
   tools/
     __init__.py          # CTX_* keys, get_xmpp / get_settings / get_openfire
     messaging.py         # send_message, get_recent_messages, search_messages
@@ -44,10 +50,14 @@ src/xmpp_mcp/
     omemo.py             # omemo_status, omemo_list_devices, omemo_set_trust
     admin.py             # Openfire of_* tools
 
+docs/operator/           # operator ("switchboard") mode: one channel-mode
+                         #   session routes XMPP to local sessions; templates,
+                         #   start-operator.sh/.ps1 (keeps it running)
 deploy/ejabberd-e2e/     # OMEMO lab: production-shaped ejabberd for a remote
   deploy.py              #   Docker host over SSH (lab CA, STARTTLS required,
   ejabberd.yml           #   MAM on); writes .secrets/env/<user>.env per account
   docker-compose.yml     #   (.secrets/ is gitignored: CA key, passwords, stores)
+  ensure-up.sh           # boot/2-min watchdog (systemd timer) for the container
 
 tests/                   # unit tests (no network)
   test_config.py
@@ -56,6 +66,9 @@ tests/                   # unit tests (no network)
   test_security_labels.py
   test_openfire_admin.py
   test_pubsub_events.py
+  test_channel.py            # channel event mapping, queue/ready, capability
+  test_identity.py           # identity header, contact-request note, instructions
+  test_reconnect.py          # auto-reconnect, capped backoff, room rejoin
   test_omemo.py              # storage, trust modes, encrypt policy, inbound
                              #   decrypt pipeline, invites/declines, requests
   test_xmpp_client.py        # opt-in `integration` marker, needs live server
@@ -343,6 +356,55 @@ Required env vars: `XMPP_JID`, `XMPP_PASSWORD`. Optional: `XMPP_HOST`,
     deprecated (auto-mapped with a warning), but simply deleting it flips an
     existing SQLite DB to the old single-host schema → every roster/archive
     query fails with "Database failure". Replace it, never just remove it.
+
+30. **Channel push needs the raw stdio write stream.** MCP SDK v2 has no
+    long-lived session object to `send_notification` on, so `channel.install`
+    wraps `fastmcp.server.mixins.transport.stdio_server` and sends
+    `SessionMessage(JSONRPCNotification(method="notifications/claude/channel"))`
+    into its write stream once a FastMCP middleware sees the first
+    post-`initialize` request. Meta keys must be `[A-Za-z0-9_]` or Claude Code
+    drops them.
+31. **Claude Code channel launch conditions.** (a) A `claude` started from inside
+    another Claude Code session (inherits `CLAUDE_CODE_CHILD_SESSION`/`CLAUDECODE`)
+    says "Channels are not currently available" — launch with a clean env.
+    (b) Without `MCP_PROTOCOL_NEGOTIATION=legacy`, `/mcp` reports "this
+    connection's protocol version has no channel delivery path". (c) The
+    `--dangerously-load-development-channels` consent prompt appears on every
+    launch. (d) Interactive sessions only — not `claude -p` / the SDK.
+32. **MUC metadata is never OMEMO-encrypted.** Room JID, name, description and
+    invitation `reason` are stored in plaintext by the server (seen in
+    ejabberd's `muc_room` and `archive` tables). Room tool descriptions warn;
+    keep secrets in message bodies only.
+33. **Tool param names**: room tools take `room_jid` (not `room`);
+    `get_recent_messages(limit<=200)`.
+
+34. **Sender identity lives in the body, not a stanza element.** slixmpp-omemo
+    only encrypts `<body>`, so `XMPP_IDENTITY` rides as the first body line
+    `[from: who | agent]` (encrypted) and is stripped on receipt. Plain XMPP
+    clients just show the line. Self-asserted — JID + OMEMO trust authenticate.
+
+35. **slixmpp 1.17 never reconnects by itself** — `connection_lost` only fires
+    `disconnected`. `XMPPClient._on_disconnected` schedules one `_reconnect`
+    (skipped before first login and during `stop()`), the reschedule backoff is
+    capped (`RECONNECT_MAX_WAIT_SEED`), and `_on_session_start` rejoins rooms.
+36. **Claude Code registers its channel handler a moment after the MCP
+    handshake.** Pushes sent right away (e.g. offline messages flushed at login)
+    are dropped silently → `ChannelPusher(ready_grace=3.0)`.
+37. **`DISABLE_TELEMETRY` / `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` switch
+    channels off** (feature flag not fetched; debug log: "channels feature is not
+    currently available"). `docs/operator/start-operator.sh` / `.ps1` unset them
+    plus inherited `CLAUDE*` vars for the operator only.
+38. **Docker ports bound to a VPN address fail at boot** if the container starts
+    before the interface exists, and Docker never retries a failed start.
+    `deploy.py` installs `ensure-up.sh` on a systemd timer (cron fallback) that
+    waits for the address and (re)starts the container.
+39. **Claude Code never restarts a dead stdio MCP server** (`/mcp` lists it as
+    failed; the agent can't reconnect it, and in auto mode it may not relaunch its
+    own session). So channel mode writes `.xmpp-heartbeat.json` (cwd = operator
+    folder, every 20 s; `heartbeat.py`) and `start-operator.sh --ensure`, run
+    every minute by launchd/cron, restarts the session after 90 s of silence.
+    In-process, `_health_loop` pings the server every 60 s and `abort()`s a
+    half-open socket so the normal reconnect path takes over.
 
 ## Test markers
 

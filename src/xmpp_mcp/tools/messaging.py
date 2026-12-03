@@ -42,6 +42,17 @@ def register(mcp: FastMCP) -> None:
                 )
             ),
         ] = None,
+        on_behalf_of: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Which local agent/session this message is from, when you relay "
+                    "for others (operator mode), e.g. 'billing'. Sent with "
+                    "XMPP_IDENTITY in the message's first line, end-to-end encrypted, "
+                    "so the recipient knows who wrote and can route the reply."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Send a 1:1 chat message to an XMPP user.
 
@@ -60,7 +71,9 @@ def register(mcp: FastMCP) -> None:
                 raise ToolError(str(exc)) from exc
         try:
             do_encrypt = xmpp.resolve_encrypt(encrypt)
-            result = await xmpp.send_chat(to, body, label=label, encrypt=do_encrypt)
+            result = await xmpp.send_chat(
+                to, body, label=label, encrypt=do_encrypt, on_behalf_of=on_behalf_of
+            )
         except XMPPError as exc:
             raise ToolError(str(exc)) from exc
         return {"sent": True, "to": to, "security_label": security_label, **result}

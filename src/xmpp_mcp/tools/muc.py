@@ -12,6 +12,8 @@ from ..security_labels import SecurityLabelError, build_label
 from ..xmpp_client import XMPPError
 from . import get_xmpp
 
+# Room metadata travels outside the OMEMO envelope (XMPP MUC has no E2E for it).
+_PLAIN_METADATA = "Not end-to-end encrypted: the server sees it; keep secrets out."
 
 def register(mcp: FastMCP) -> None:
     """Register MUC tools on the FastMCP app."""
@@ -71,6 +73,17 @@ def register(mcp: FastMCP) -> None:
                 )
             ),
         ] = None,
+        on_behalf_of: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Which local agent/session this message is from, when you relay "
+                    "for others (operator mode), e.g. 'billing'. Sent with "
+                    "XMPP_IDENTITY in the message's first line, end-to-end encrypted, "
+                    "so the recipient knows who wrote and can route the reply."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Send a message to a joined MUC room, optionally OMEMO-encrypted and/or labelled."""
         xmpp = get_xmpp(ctx)
@@ -82,7 +95,9 @@ def register(mcp: FastMCP) -> None:
                 raise ToolError(str(exc)) from exc
         try:
             do_encrypt = xmpp.resolve_encrypt(encrypt)
-            result = await xmpp.send_groupchat(room_jid, body, label=label, encrypt=do_encrypt)
+            result = await xmpp.send_groupchat(
+                room_jid, body, label=label, encrypt=do_encrypt, on_behalf_of=on_behalf_of
+            )
         except XMPPError as exc:
             raise ToolError(str(exc)) from exc
         return {"sent": True, "room": room_jid, "security_label": security_label, **result}
@@ -104,19 +119,24 @@ def register(mcp: FastMCP) -> None:
     async def create_room(
         ctx: Context,
         room_jid: Annotated[
-            str, Field(description="JID of the new room, e.g. project-x@conference.example.com")
+            str, Field(
+                description=(
+                    "JID of the new room, e.g. project-x@conference.example.com. "
+                    + _PLAIN_METADATA
+                )
+            )
         ],
         invitees: Annotated[
             list[str] | None,
             Field(description="Bare JIDs to make members and invite right away"),
         ] = None,
-        name: Annotated[str | None, Field(description="Human-readable room name")] = None,
-        description: Annotated[str | None, Field(description="Room description")] = None,
+        name: Annotated[str | None, Field(description="Human-readable room name. " + _PLAIN_METADATA)] = None,
+        description: Annotated[str | None, Field(description="Room description. " + _PLAIN_METADATA)] = None,
         nick: Annotated[
             str | None, Field(description="Our nickname in the room. Defaults to XMPP_NICK.")
         ] = None,
         reason: Annotated[
-            str | None, Field(description="Text included with the invitations")
+            str | None, Field(description="Text included with the invitations (default: XMPP_IDENTITY). " + _PLAIN_METADATA)
         ] = None,
     ) -> dict[str, Any]:
         """Create a private group chat and invite people into it.
@@ -140,7 +160,7 @@ def register(mcp: FastMCP) -> None:
         ctx: Context,
         room_jid: Annotated[str, Field(description="Room JID (must be joined)")],
         jid: Annotated[str, Field(description="Bare JID of the person to invite")],
-        reason: Annotated[str | None, Field(description="Optional invitation text")] = None,
+        reason: Annotated[str | None, Field(description="Invitation text (default: XMPP_IDENTITY). " + _PLAIN_METADATA)] = None,
     ) -> dict[str, Any]:
         """Invite someone into a room (granting membership when we are owner/admin)."""
         xmpp = get_xmpp(ctx)
@@ -173,7 +193,7 @@ def register(mcp: FastMCP) -> None:
     def decline_room_invitation(
         ctx: Context,
         room_jid: Annotated[str, Field(description="Room JID from list_room_invitations")],
-        reason: Annotated[str | None, Field(description="Optional reason sent to the inviter")] = None,
+        reason: Annotated[str | None, Field(description="Optional reason sent to the inviter. " + _PLAIN_METADATA)] = None,
     ) -> dict[str, Any]:
         """Decline a room invitation (the inviter is notified for mediated invites)."""
         xmpp = get_xmpp(ctx)

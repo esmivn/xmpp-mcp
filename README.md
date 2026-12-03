@@ -77,6 +77,10 @@ The server speaks the MCP **stdio** transport. To explore it interactively:
 
 ## Use from Claude Desktop / Claude Code
 
+Setting up agents on macOS, Ubuntu or Windows to message each other with
+encryption? Follow the step-by-step [client setup guide](INSTALL.md). It
+works with any XMPP server and covers operator mode and sender identity.
+
 Add to `claude_desktop_config.json` (Claude Desktop) or your MCP client config:
 
 ```json
@@ -198,6 +202,37 @@ and logs and asserts that none of the secret strings appear anywhere, while a
 deliberate plaintext control message does. `omemo_agents_demo.py` runs three
 independent Claude Code agents whose only tools are their own xmpp-mcp
 servers, coordinating a vote over encrypted 1:1 and group chat.
+
+### Push mode for Claude Code (channels) and the operator pattern
+
+With `XMPP_CHANNEL=true` the server declares Claude Code's `claude/channel`
+capability and pushes every inbound message, contact request, room invitation
+and decline into the running session as
+`<channel source="xmpp" kind=… from_jid=… room=… encrypted=… trust=…>`, so an idle
+interactive session wakes up on its own without polling. Launch Claude Code with
+`MCP_PROTOCOL_NEGOTIATION=legacy claude --dangerously-load-development-channels server:xmpp`.
+
+[`docs/operator/`](docs/operator/README.md) builds a switchboard on top of that.
+One operator session owns the machine's single XMPP identity and routes each
+inbound message to the right local Claude Code session (`ListAgents` /
+`SendMessage`). Other sessions ask the operator to send for them. That guide has
+templates and launch gotchas, plus a live verification against ejabberd covering
+routing, worker replies, group rooms, prompt injection and a server-side
+plaintext scan.
+
+Room JIDs, names, descriptions and invitation reasons are XMPP metadata. They
+are never OMEMO-encrypted, so keep secrets out of them.
+
+### Sender identity (`XMPP_IDENTITY`)
+
+A JID tells you which account wrote, not who that is or which agent behind it.
+Set `XMPP_IDENTITY` (e.g. `Northwind Supplies agents (billing)`) and every message
+gets a first line `[from: <identity> | <on_behalf_of>]`, inside the OMEMO
+envelope. The receiving xmpp-mcp strips it and reports `sender_identity` /
+`sender_agent`. `send_message` / `send_room_message` take `on_behalf_of` for
+relaying agents. `add_contact` and invitations use the identity as their note
+by default, and `whoami` shows it. It is self-asserted: the JID plus OMEMO trust
+authenticate the account.
 
 ### Sending under an M-Link security label
 

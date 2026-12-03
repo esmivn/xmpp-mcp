@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import ssl
+import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +43,17 @@ MUC_USER_NS = "http://jabber.org/protocol/muc#user"
 DIRECT_INVITE_NS = "jabber:x:conference"
 EME_NS = "urn:xmpp:eme:0"
 # PEP nodes used internally by OMEMO; kept out of the pubsub event buffer.
+# Reconnect back-off cap: slixmpp computes the next wait as seed*2+1, so a
+# seed of 4 keeps every retry within 9s.
+RECONNECT_MAX_WAIT_SEED = 4
+# Connection health check (see ``_health_loop``): ping the server this often
+# while the session is up, and give up on an unanswered ping after
+# HEALTH_PING_TIMEOUT. A half-open TCP connection (laptop sleep, NAT/VPN
+# change) otherwise looks "connected" forever while nothing arrives.
+HEALTH_INTERVAL = 60.0
+HEALTH_PING_TIMEOUT = 20.0
+# Down this long with no connection attempt in flight → start one ourselves.
+HEALTH_STUCK_AFTER = 120.0
 _INTERNAL_PEP_PREFIXES = ("eu.siacs.conversations.axolotl", "urn:xmpp:omemo:")
 
 # Room configuration applied by ``create_room``. Fields the server doesn't
@@ -116,6 +128,9 @@ class XMPPClient:
         self._granted_by_invite: set[tuple[str, str]] = set()
         # Pulsed whenever something an agent may be waiting for arrives.
         self._activity = asyncio.Event()
+        # Callbacks ``(kind, record)`` fired for every inbound event — used by
+        # the Claude Code channel to push events into a live session.
+        self._listeners: list[Any] = []
 
         # XEPs every tool surface depends on. xep_0258 (security labels) is
         # registered separately in start() because it is our own plugin.
@@ -183,6 +198,30 @@ class XMPPClient:
         # down the session even though PLAIN was about to succeed.)
         self.xmpp.add_event_handler("failed_all_auth", self._on_failed_auth)
         self.xmpp.add_event_handler("connection_failed", self._on_connection_failed)
+        # slixmpp does not reconnect after a dropped connection (server restart,
+        # network blip): it only fires ``disconnected``. A long-running agent
+        # (e.g. a channel-mode operator) must come back on its own.
+        self.xmpp.add_event_handler("disconnected", self._on_disconnected)
+        self._stopping = False
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self.reconnects = 0
+        # Connection state, for the health check, ``whoami`` and the heartbeat.
+        self._session_up = False
+        self._down_since: float | None = None
+        self._last_ok: float | None = None
+        self._last_disconnect_reason: str | None = None
+        self._health_task: asyncio.Task[None] | None = None
+        # slixmpp's retry back-off doubles up to 300s; cap it so we are back
+        # within ~10s of the server returning.
+        original_reschedule = self.xmpp.reschedule_connection_attempt
+
+        def capped_reschedule() -> Any:
+            self.xmpp._connect_loop_wait = min(
+                self.xmpp._connect_loop_wait, RECONNECT_MAX_WAIT_SEED
+            )
+            return original_reschedule()
+
+        self.xmpp.reschedule_connection_attempt = capped_reschedule
         # ``message`` fires for *every* incoming message stanza — including
         # groupchat. ``groupchat_message`` is an additional, narrower event
         # raised by xep_0045 for the same stanza, so subscribing to both
@@ -233,10 +272,7 @@ class XMPPClient:
         s = self._settings
         if self._rx_task is None:
             self._rx_task = asyncio.create_task(self._rx_worker(), name="xmpp-rx")
-        if s.xmpp_host:
-            self.xmpp.connect(host=s.xmpp_host, port=s.xmpp_port)
-        else:
-            self.xmpp.connect()
+        self._connect()
         try:
             await asyncio.wait_for(self._ready, timeout=s.xmpp_connect_timeout)
         except asyncio.TimeoutError as exc:
@@ -259,9 +295,131 @@ class XMPPClient:
                 "OMEMO ready: device %s, fingerprint %s",
                 own["device_id"], own["fingerprint"],
             )
+        if self._health_task is None:
+            self._health_task = asyncio.create_task(self._health_loop(), name="xmpp-health")
+
+    def _connect(self) -> None:
+        s = self._settings
+        if s.xmpp_host:
+            self.xmpp.connect(host=s.xmpp_host, port=s.xmpp_port)
+        else:
+            self.xmpp.connect()
+
+    def _on_disconnected(self, reason: Any) -> None:
+        self._session_up = False
+        if self._down_since is None:
+            self._down_since = time.time()
+        if reason:  # an abort() we caused has no reason; keep the one we set
+            self._last_disconnect_reason = str(reason)
+        if self._stopping or not self._ready.done():
+            return  # our own shutdown, or start() is still handling the first connect
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        logger.warning("XMPP connection lost (%s); reconnecting", reason)
+        self._reconnect_task = asyncio.create_task(self._reconnect(), name="xmpp-reconnect")
+
+    async def _reconnect(self) -> None:
+        await asyncio.sleep(1.0)
+        if not self._stopping:
+            # One connect() is enough: slixmpp keeps retrying (with our capped
+            # back-off) until the TCP + TLS connection succeeds.
+            self._connect()
+
+    def _connect_in_flight(self) -> bool:
+        attempt = getattr(self.xmpp, "_current_connection_attempt", None)
+        if attempt is not None and not attempt.done():
+            return True
+        return self._reconnect_task is not None and not self._reconnect_task.done()
+
+    async def _health_loop(self) -> None:
+        """Keep the connection alive for the life of the process.
+
+        * Session up: ping the server. No answer within HEALTH_PING_TIMEOUT →
+          abort the socket; ``_on_disconnected`` then reconnects.
+        * Session down for HEALTH_STUCK_AFTER with no connection attempt in
+          flight → start one (belt and braces; should not normally happen).
+        """
+        while not self._stopping:
+            await asyncio.sleep(HEALTH_INTERVAL)
+            try:
+                await self._health_check()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # the loop must survive anything
+                logger.warning("Health check failed", exc_info=True)
+
+    async def _health_check(self) -> None:
+        if self._stopping:
+            return
+        if self._session_up:
+            try:
+                await self.xmpp.plugin["xep_0199"].ping(
+                    self.xmpp.boundjid.domain, timeout=HEALTH_PING_TIMEOUT
+                )
+            except IqTimeout:
+                logger.warning("Server did not answer a ping; dropping the connection")
+                self.force_reconnect("ping timeout")
+                return
+            except IqError:
+                pass  # an error reply still proves the stream is alive
+            self._last_ok = time.time()
+            return
+        down_for = time.time() - (self._down_since or time.time())
+        if down_for >= HEALTH_STUCK_AFTER and not self._connect_in_flight():
+            logger.warning("Disconnected for %.0fs with no attempt in flight; connecting", down_for)
+            self._connect()
+
+    def force_reconnect(self, reason: str = "requested") -> None:
+        """Drop the current connection (if any) and connect again."""
+        self._last_disconnect_reason = reason
+        if self.xmpp.transport is not None:
+            self.xmpp.abort()  # → connection_lost → _on_disconnected → reconnect
+        elif not self._connect_in_flight():
+            self._connect()
+
+    async def reconnect_now(self, timeout: float = 30.0) -> dict[str, Any]:
+        """Force a reconnect and wait (up to ``timeout``) for the new session."""
+        before = self.reconnects
+        self.force_reconnect("requested by agent")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+            if self._session_up and self.reconnects > before:
+                break
+        return self.connection_state()
+
+    def connection_state(self) -> dict[str, Any]:
+        """JSON-safe summary of the XMPP connection, for agents and the heartbeat."""
+        now = time.time()
+
+        def iso(t: float | None) -> str | None:
+            return datetime.fromtimestamp(t, timezone.utc).isoformat() if t else None
+
+        return {
+            "connected": self._session_up,
+            "down_since": iso(self._down_since),
+            "down_seconds": round(now - self._down_since) if self._down_since else 0,
+            "last_ok": iso(self._last_ok),
+            "reconnects": self.reconnects,
+            "last_disconnect_reason": self._last_disconnect_reason,
+        }
+
+    async def _rejoin_rooms(self) -> None:
+        for room, nick in list(self._joined_rooms.items()):
+            try:
+                await self._join_wait_presence(room, nick)
+                logger.info("Rejoined %s as %s", room, nick)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not rejoin %s after reconnect: %r", room, exc)
 
     async def stop(self) -> None:
         """Leave joined rooms and disconnect cleanly."""
+        self._stopping = True
+        for task in (self._reconnect_task, self._health_task):
+            if task is not None:
+                task.cancel()
+        self._reconnect_task = None
+        self._health_task = None
         for room, nick in list(self._joined_rooms.items()):
             try:
                 self.xmpp.plugin["xep_0045"].leave_muc(room, nick)
@@ -287,8 +445,17 @@ class XMPPClient:
             if not self._ready.done():
                 self._ready.set_exception(XMPPError(f"Roster fetch failed on login: {exc}"))
             return
+        self._session_up = True
+        self._down_since = None
+        self._last_ok = time.time()
         if not self._ready.done():
             self._ready.set_result(True)
+        else:
+            # A reconnect: presence and roster are back; rejoin our rooms
+            # (presence-only, no history replay).
+            self.reconnects += 1
+            logger.info("XMPP session re-established as %s", self.xmpp.boundjid.full)
+            asyncio.create_task(self._rejoin_rooms(), name="xmpp-rejoin")
 
     def _on_failed_auth(self, _event: Any) -> None:
         if not self._ready.done():
@@ -379,13 +546,33 @@ class XMPPClient:
         elif not msg["body"]:
             return
 
-        self._inbox.append(record)
-        self._notify_activity()
+        from . import identity
 
-    def _notify_activity(self) -> None:
-        """Wake every ``wait_for_activity`` caller."""
+        who, agent, text = identity.parse(record["body"])
+        record["body"] = text
+        record["sender_identity"] = who
+        record["sender_agent"] = agent
+        self._inbox.append(record)
+        self._notify_activity("message", record)
+
+    def add_listener(self, callback: Any) -> None:
+        """Register ``callback(kind, record)`` for inbound events.
+
+        ``kind`` is one of ``message``, ``contact_request``, ``room_invitation``,
+        ``invitation_declined``. Callbacks run synchronously on the event loop
+        and must not block; exceptions are logged and swallowed.
+        """
+        self._listeners.append(callback)
+
+    def _notify_activity(self, kind: str, record: dict[str, Any]) -> None:
+        """Wake every ``wait_for_activity`` caller and inform listeners."""
         self._activity.set()
         self._activity = asyncio.Event()
+        for cb in self._listeners:
+            try:
+                cb(kind, dict(record))
+            except Exception:  # noqa: BLE001
+                logger.exception("Inbound-event listener failed")
 
     async def wait_for_activity(self, timeout: float) -> bool:
         """Block until a message / invitation / contact request arrives."""
@@ -489,8 +676,24 @@ class XMPPClient:
             logger.warning("OMEMO encryption warning: %s", w)
         return encrypted, warnings
 
+    def _stamp(self, body: str, on_behalf_of: str | None) -> str:
+        """Prefix the XMPP_IDENTITY header (see identity.py); travels encrypted."""
+        from . import identity
+
+        return identity.stamp(
+            body,
+            self._settings.xmpp_identity,
+            on_behalf_of,
+            fallback=self.xmpp.boundjid.bare,
+        )
+
     async def send_chat(
-        self, to: str, body: str, label: Any = None, encrypt: bool = False
+        self,
+        to: str,
+        body: str,
+        label: Any = None,
+        encrypt: bool = False,
+        on_behalf_of: str | None = None,
     ) -> dict[str, Any]:
         """Send a 1:1 chat message, optionally OMEMO-encrypted.
 
@@ -498,7 +701,7 @@ class XMPPClient:
         the OMEMO envelope so a label-enforcing server (M-Link) can still apply
         its policy — the label is metadata, the body stays end-to-end.
         """
-        msg = self.xmpp.make_message(mto=to, mbody=body, mtype="chat")
+        msg = self.xmpp.make_message(mto=to, mbody=self._stamp(body, on_behalf_of), mtype="chat")
         warnings: list[str] = []
         if encrypt:
             msg, warnings = await self._omemo_encrypt(msg, {JID(to).bare})
@@ -508,12 +711,17 @@ class XMPPClient:
         return {"id": msg["id"], "encrypted": encrypt, "warnings": warnings}
 
     async def send_groupchat(
-        self, room: str, body: str, label: Any = None, encrypt: bool = False
+        self,
+        room: str,
+        body: str,
+        label: Any = None,
+        encrypt: bool = False,
+        on_behalf_of: str | None = None,
     ) -> dict[str, Any]:
         """Send a message to a MUC room, optionally OMEMO-encrypted for all members."""
         if room not in self._joined_rooms:
             raise XMPPError(f"Not joined to room {room} — call join_room first")
-        msg = self.xmpp.make_message(mto=room, mbody=body, mtype="groupchat")
+        msg = self.xmpp.make_message(mto=room, mbody=self._stamp(body, on_behalf_of), mtype="groupchat")
         warnings: list[str] = []
         recipients: list[str] = []
         if encrypt:
@@ -648,7 +856,7 @@ class XMPPClient:
             "timestamp": _now_iso(),
         }
         logger.info("Contact request from %s queued for review", bare)
-        self._notify_activity()
+        self._notify_activity("contact_request", self._contact_requests[bare])
 
     def list_contact_requests(self) -> list[dict[str, Any]]:
         """Pending inbound presence-subscription requests (oldest first)."""
@@ -674,19 +882,36 @@ class XMPPClient:
         was_pending = self._contact_requests.pop(bare, None) is not None
         return {"jid": bare, "declined": True, "was_pending": was_pending}
 
-    async def add_contact(self, jid: str, name: str | None = None) -> None:
-        """Add a roster entry and send a subscription request."""
+    async def add_contact(
+        self, jid: str, name: str | None = None, message: str | None = None
+    ) -> str | None:
+        """Add a roster entry and send a subscription request.
+
+        ``message`` (default: ``XMPP_IDENTITY``) rides along as the request's
+        ``<status>`` so the other side knows who is asking and why. Returns the
+        note actually sent.
+        """
         bare = JID(jid).bare
+        note = message if message is not None else self._settings.xmpp_identity
         try:
             await self.xmpp.client_roster.update(bare, name=name)
         except (IqError, IqTimeout) as exc:
             raise XMPPError(f"Failed to add contact {jid}: {exc}") from exc
         self._outgoing_requests.add(bare)
         item = self.xmpp.client_roster[bare]
-        item.subscribe()  # <presence type='subscribe'/>, marks pending_out
+        # Same as item.subscribe(), plus the introduction note.
+        pres = self.xmpp.Presence()
+        pres["to"] = bare
+        pres["type"] = "subscribe"
+        if note:
+            pres["status"] = note
+        item["pending_out"] = True
+        item.save()
+        pres.send()
         if bare in self._contact_requests:
             # They already asked us: adding them back is consent.
             self.accept_contact_request(bare, subscribe_back=False)
+        return note or None
 
     async def remove_contact(self, jid: str) -> None:
         """Remove a roster entry and unsubscribe."""
@@ -890,8 +1115,10 @@ class XMPPClient:
         except (IqError, IqTimeout) as exc:
             # Not an owner/admin: rely on the room letting occupants invite.
             logger.info("Could not make %s a member of %s: %s", bare, room, exc)
+        if not reason and self._settings.xmpp_identity:
+            reason = f"Invitation from {self._settings.xmpp_identity}"
         muc.invite(room, bare, reason or "")
-        return {"room": room, "jid": bare, "member": member, "invited": True}
+        return {"room": room, "jid": bare, "member": member, "invited": True, "reason": reason or None}
 
     async def destroy_room(self, room: str, reason: str | None = None) -> None:
         """Destroy a room we own."""
@@ -915,7 +1142,7 @@ class XMPPClient:
             "timestamp": _now_iso(),
         }
         logger.info("Invitation to %s from %s", room, invite["from"])
-        self._notify_activity()
+        self._notify_activity("room_invitation", self._room_invites[room])
 
     def _on_direct_invite(self, msg: Any) -> None:
         if msg.xml.find(f"{{{MUC_USER_NS}}}x/{{{MUC_USER_NS}}}invite") is not None:
@@ -932,7 +1159,7 @@ class XMPPClient:
             "kind": "direct",
             "timestamp": _now_iso(),
         }
-        self._notify_activity()
+        self._notify_activity("room_invitation", self._room_invites[room])
 
     def _on_muc_decline(self, msg: Any) -> None:
         decline = msg["muc"]["decline"]
@@ -946,7 +1173,7 @@ class XMPPClient:
             "membership_revoked": False,
         }
         self._invite_declines.append(record)
-        self._notify_activity()
+        self._notify_activity("invitation_declined", record)
         if who and (room, who) in self._granted_by_invite:
             # The membership only existed to let them accept; revoke it so
             # group messages are no longer encrypted for someone who said no.
@@ -997,6 +1224,7 @@ class XMPPClient:
         out["store"] = str(xep.storage.path)
         out["trust_mode"] = self._settings.xmpp_omemo_trust
         out["require_encryption"] = self._settings.xmpp_omemo_require
+        out["identity"] = self._settings.xmpp_identity
         out["other_own_devices"] = [device_to_dict(d) for d in sorted(others, key=lambda d: d.device_id)]
         return out
 
