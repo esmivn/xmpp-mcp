@@ -12,7 +12,14 @@ _datas = []
 _binaries = []
 _hiddenimports = []
 
-for _pkg in ("slixmpp", "fastmcp", "pydantic", "pydantic_settings", "httpx"):
+# OMEMO stack: slixmpp_omemo/omemo/twomemo/oldmemo ship .proto-derived
+# modules and XML schemas (data files); xeddsa / doubleratchet / x3dh carry
+# compiled extensions.
+for _pkg in (
+    "slixmpp", "fastmcp", "pydantic", "pydantic_settings", "httpx",
+    "slixmpp_omemo", "omemo", "twomemo", "oldmemo", "xeddsa", "x3dh",
+    "doubleratchet", "xmlschema", "elementpath", "google.protobuf",
+):
     _d, _b, _h = collect_all(_pkg)
     _datas += _d
     _binaries += _b

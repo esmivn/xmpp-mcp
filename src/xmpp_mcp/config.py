@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -41,6 +43,54 @@ class Settings(BaseSettings):
     )
     xmpp_inbox_size: int = Field(
         500, description="Max number of inbound messages buffered in memory"
+    )
+    xmpp_ca_file: str | None = Field(
+        None,
+        description=(
+            "PEM file with the CA certificate(s) to trust for the server's TLS "
+            "certificate (e.g. a private lab CA). Verification stays on."
+        ),
+    )
+    xmpp_auto_authorize: bool = Field(
+        True,
+        description=(
+            "Automatically accept incoming presence-subscription (contact) requests "
+            "and subscribe back. Set false to review them with list_contact_requests "
+            "/ accept_contact_request / decline_contact_request."
+        ),
+    )
+
+    # --- XEP-0384 OMEMO end-to-end encryption ---------------------------------
+    xmpp_omemo_enabled: bool = Field(
+        False,
+        description=(
+            "Enable OMEMO (XEP-0384) end-to-end encryption. When on, outgoing 1:1 "
+            "and group messages are encrypted by default and inbound OMEMO "
+            "messages are decrypted transparently."
+        ),
+    )
+    xmpp_omemo_store: str | None = Field(
+        None,
+        description=(
+            "JSON file holding this account's OMEMO identity, sessions and trust "
+            "decisions. Must be durable and private to this account. Defaults to "
+            "$XDG_STATE_HOME/xmpp-mcp/omemo/<bare-jid>.json."
+        ),
+    )
+    xmpp_omemo_trust: Literal["btbv", "manual"] = Field(
+        "btbv",
+        description=(
+            "OMEMO trust policy: 'btbv' (blind trust before verification) or "
+            "'manual' (encryption fails until each new device is trusted with "
+            "omemo_set_trust)."
+        ),
+    )
+    xmpp_omemo_require: bool = Field(
+        False,
+        description=(
+            "Refuse to send any message unencrypted (send_message / "
+            "send_room_message with encrypt=false fail)."
+        ),
     )
 
     # --- Openfire REST API admin (optional) -----------------------------------

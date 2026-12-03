@@ -1,0 +1,30 @@
+# ejabberd for the xmpp-mcp OMEMO end-to-end lab (see deploy.py).
+#
+# Ports bind to ${BIND_IP} only (default: the VPN address of the host), so the
+# server is reachable from VPN clients but not from the LAN / internet.
+
+name: xmpp-mcp-omemo
+
+services:
+  ejabberd:
+    image: ghcr.io/processone/ejabberd:26.09.1
+    container_name: xmpp-mcp-omemo-ejabberd
+    restart: unless-stopped
+    ports:
+      - "${BIND_IP:-127.0.0.1}:5222:5222"   # c2s, STARTTLS required
+      - "${BIND_IP:-127.0.0.1}:5223:5223"   # c2s, direct TLS
+      - "127.0.0.1:5280:5280"               # web admin, loopback only
+    volumes:
+      - ./ejabberd.yml:/opt/ejabberd/conf/ejabberd.yml:ro
+      - ./server.pem:/opt/ejabberd/conf/server.pem:ro
+      - ./lab-ca.pem:/opt/ejabberd/conf/lab-ca.pem:ro
+      - ejabberd-db:/opt/ejabberd/database
+    healthcheck:
+      test: ["CMD-SHELL", "ejabberdctl status"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
+volumes:
+  ejabberd-db:

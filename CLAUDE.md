@@ -1,7 +1,8 @@
 # xmpp-mcp
 
-An MCP server that lets an LLM operate over XMPP — direct and group chat,
-roster/presence, service discovery, **XEP-0258 security labels** (Isode
+An MCP server that lets an LLM operate over XMPP — direct and group chat with
+**OMEMO end-to-end encryption (XEP-0384)**, contact requests and room
+invitations, roster/presence, service discovery, **XEP-0258 security labels** (Isode
 M-Link), full **XEP-0060 pubsub + XEP-0004 data forms**, plus admin over the
 Openfire REST API plugin.
 
@@ -11,8 +12,8 @@ RFC 6120/6121 so it also works against ejabberd, Prosody, etc.
 
 ## Stack & layout
 
-Python 3.11+ • FastMCP v2 (`fastmcp` ≥ 2.0) • slixmpp (1.15+) • httpx •
-pydantic-settings.
+Python 3.11+ • FastMCP (`fastmcp` ≥ 2.0; 4.x works) • slixmpp (1.15+) •
+slixmpp-omemo 2.2 (python-omemo, oldmemo/twomemo) • httpx • pydantic-settings.
 
 ```
 src/xmpp_mcp/
@@ -20,8 +21,11 @@ src/xmpp_mcp/
   __main__.py            # `python -m xmpp_mcp` entry; PyInstaller entry too
   server.py              # FastMCP app, lifespan, tool registration, main()
   config.py              # pydantic-settings Settings (XMPP_* + OPENFIRE_*)
-  xmpp_client.py         # slixmpp ClientXMPP wrapper, inbox deque,
-                         #   pubsub event buffer, pubsub property
+  xmpp_client.py         # slixmpp ClientXMPP wrapper, inbox deque + in-order
+                         #   rx worker (OMEMO decrypt), contact requests,
+                         #   room invites/create, pubsub event buffer
+  omemo.py               # XEP-0384: JSON-file Storage, XEP_0384Impl plugin
+                         #   (btbv/manual trust), fingerprint formatting
   data_forms.py          # XEP-0004 DataForm / FormField TypedDicts;
                          #   parse_form, build_form_element, build_submit_form
   security_labels.py     # XEP-0258 catalog fetch + label builder (M-Link)
@@ -37,7 +41,13 @@ src/xmpp_mcp/
     disco.py             # discover_features, list_security_labels + resource
     pubsub.py            # 23 pubsub tools (see "Pubsub surface" below)
     mam.py               # mam_query — XEP-0313 historical room queries
+    omemo.py             # omemo_status, omemo_list_devices, omemo_set_trust
     admin.py             # Openfire of_* tools
+
+deploy/ejabberd-e2e/     # OMEMO lab: production-shaped ejabberd for a remote
+  deploy.py              #   Docker host over SSH (lab CA, STARTTLS required,
+  ejabberd.yml           #   MAM on); writes .secrets/env/<user>.env per account
+  docker-compose.yml     #   (.secrets/ is gitignored: CA key, passwords, stores)
 
 tests/                   # unit tests (no network)
   test_config.py
@@ -46,6 +56,8 @@ tests/                   # unit tests (no network)
   test_security_labels.py
   test_openfire_admin.py
   test_pubsub_events.py
+  test_omemo.py              # storage, trust modes, encrypt policy, inbound
+                             #   decrypt pipeline, invites/declines, requests
   test_xmpp_client.py        # opt-in `integration` marker, needs live server
 
 tests/integration/       # docker-based E2E (two labs available — see below)
@@ -80,6 +92,9 @@ tests/integration/       # docker-based E2E (two labs available — see below)
 scripts/                 # one-off demo runners (use the test fixtures + an
   demo_chat_search.py    #   in-process FastMCP Client)
   demo_pubsub_forms.py
+  omemo_e2e_verify.py    # 4 xmpp-mcp stdio processes vs the OMEMO lab: 42
+                         #   checks + server-side ciphertext-only scan (SSH)
+  omemo_agents_demo.py   # 3 real `claude -p` agents, xmpp tools only
 ```
 
 ## MCP tool surface (`pytest`-verified)
@@ -88,6 +103,23 @@ scripts/                 # one-off demo runners (use the test fixtures + an
 
 Notably:
 
+- **OMEMO** (`XMPP_OMEMO_ENABLED=true`): `send_message` / `send_room_message`
+  take `encrypt: bool | None` (None = encrypt when OMEMO is on). Never falls
+  back to plaintext silently — no usable recipient device ⇒ ToolError.
+  Inbox records carry `encrypted` and `omemo{device_id,fingerprint,trust}`
+  or `decrypt_error`. Group encryption targets occupants' real JIDs ∪
+  owner/admin/member lists (room must be non-anonymous).
+- `wait_for_messages(timeout_seconds, from_jid?, room?)` — blocking drain;
+  the agent-friendly way to converse. Woken by an `asyncio.Event` pulsed on
+  every inbox append / invite / contact request / decline.
+- Contact requests: `add_contact` sends `subscribe`; with
+  `XMPP_AUTO_AUTHORIZE=false` inbound requests queue for
+  `list/accept/decline_contact_request`. A reciprocal request (we asked first)
+  is auto-approved.
+- Rooms: `create_room` (members-only, whois=anyone, persistent, non-public),
+  `invite_to_room` (grants `member` then mediated invite),
+  `list/accept/decline_room_invitation`. A decline revokes membership that
+  our own invite granted.
 - `search_messages(query?, room?, participant?, since?, limit?)` — non-destructive
   search over the inbox. Powers "who said X about Y" workflows. Inbox records
   carry `room` and `nick` derived fields for clean filtering.
@@ -117,7 +149,7 @@ items (PEP, ATOM, JSON-in-pubsub).
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 
-# unit tests (fast, no network) — 44 tests, ~2.5s
+# unit tests (fast, no network) — 63 tests, ~2s
 .\.venv\Scripts\python.exe -m pytest -m "not docker and not integration"
 
 # full docker-based E2E suite (boots Openfire) — 52 tests, ~70s
@@ -132,6 +164,11 @@ python start-lab.py              # Openfire (legacy, of_* admin works,
                                  #   MAM doesn't — see gotcha #16)
 python start-lab-ejabberd.py     # ejabberd 25.04 (MAM works, no Openfire REST,
                                  #   what you want for cross-session history)
+
+# OMEMO lab on a remote Docker host (key must be in ssh-agent)
+python deploy/ejabberd-e2e/deploy.py --ssh user@host --domain host.example
+python scripts/omemo_e2e_verify.py --ssh user@host     # ~70s, 42 checks
+python scripts/omemo_agents_demo.py --ssh user@host    # real agents, costs tokens
 
 # real-LLM tests (opt-in, costs API tokens, needs ANTHROPIC_API_KEY)
 $env:ANTHROPIC_API_KEY = "sk-…"
@@ -153,7 +190,8 @@ python scripts\demo_pubsub_forms.py             # publish form, 3 fills, read ba
 ```
 
 Required env vars: `XMPP_JID`, `XMPP_PASSWORD`. Optional: `XMPP_HOST`,
-`XMPP_PORT`, `XMPP_TLS_INSECURE`, `XMPP_NICK`, `OPENFIRE_BASE_URL` +
+`XMPP_PORT`, `XMPP_TLS_INSECURE`, `XMPP_CA_FILE`, `XMPP_NICK`,
+`XMPP_AUTO_AUTHORIZE`, `XMPP_OMEMO_ENABLED` / `_STORE` / `_TRUST` / `_REQUIRE`, `OPENFIRE_BASE_URL` +
 `OPENFIRE_ADMIN_USER` / `OPENFIRE_ADMIN_PASSWORD` (enables `of_*` tools). See
 `.env.example`.
 
@@ -268,6 +306,44 @@ Required env vars: `XMPP_JID`, `XMPP_PASSWORD`. Optional: `XMPP_HOST`,
     SCRAM-derived secrets internally. No special bootstrap needed beyond
     `ejabberdctl register <user> <domain> <password>`.
 
+20. **slixmpp stanza iteration has a shared cursor.** `for x in stanza:`
+    stores its index *on the stanza object*. xep_0060 iterates
+    `msg['pubsub_event']['items']` while firing `pubsub_publish` per item;
+    a handler that iterates the same object resets the cursor → xep_0060
+    loops forever (event loop wedged, every timeout dead). Only bit once
+    notifications lacked an `id` (ejabberd PEP) so the msg-id dedupe stopped
+    masking it. Iterate a snapshot: `list(items.iterables)`.
+21. **ejabberd stamps PEP notifications for *explicit* subscriptions with
+    `from=pubsub.<domain>`** — the node owner is lost. slixmpp-omemo would file
+    them as the component's device list; `XEP_0384Impl._on_device_list_update`
+    drops device lists from JIDs without a localpart, and `_omemo_encrypt`
+    force-downloads device lists of non-mutual recipients (and of anyone with
+    no known device — the PEP push lags right after a new subscription).
+22. **`message` event fires only for stanzas with `<body>`.** MUC declines and
+    OMEMO key-transport/heartbeat messages have none → raw `Callback`
+    handlers (`StanzaPath('message/muc/decline')`, `MatchXPath(...axolotl}encrypted)`).
+23. **xep_0045 `groupchat_decline` never fires for clients** (checks
+    `msg['from'] in self.rooms.keys()`, but `rooms` is keyed by `pfrom`).
+24. **ejabberd mediated invites also carry `<x xmlns='jabber:x:conference'>`**,
+    so xep_0249's `groupchat_direct_invite` fires for them too — skip it when a
+    muc#user `<invite>` is present, else the record loses the real inviter.
+25. **New MUC rooms are locked until configured**; `join_muc_wait` also waits
+    for the subject and can stall. `create_room` uses a presence-only join
+    (`_join_wait_presence`) and reads status 201 to know it created the room.
+26. **OMEMO group chat needs a non-anonymous room** (decrypt maps the
+    occupant nick → real JID) and members-only is strongly advised.
+27. **slixmpp-omemo 2.2 only carries bodies over legacy OMEMO**
+    (`eu.siacs.conversations.axolotl`); OMEMO:2 decrypt raises
+    NotImplementedError (SCE). Fine for interop — every mainstream client
+    speaks legacy OMEMO.
+28. **Tool return values must be JSON-serialisable** — slixmpp `JID` objects
+    leak out of `get_jid_property`; wrap in `str()`.
+
+29. **ejabberd `new_sql_schema` → `sql_schema_multihost`.** The old option is
+    deprecated (auto-mapped with a warning), but simply deleting it flips an
+    existing SQLite DB to the old single-host schema → every roster/archive
+    query fails with "Database failure". Replace it, never just remove it.
+
 ## Test markers
 
 - `not docker and not integration` → fast unit tests, no network/Docker
@@ -311,4 +387,8 @@ Required env vars: `XMPP_JID`, `XMPP_PASSWORD`. Optional: `XMPP_HOST`,
   self-signed cert and the test env sets `XMPP_TLS_INSECURE=true`. Production
   deployments should leave it `false`.
 - **Single bot account per MCP server instance.** Multi-tenant is out of
-  scope — run separate instances per identity if needed.
+  scope — run separate instances per identity if needed (each with its own
+  `XMPP_OMEMO_STORE`).
+- **OMEMO scope**: message bodies only (no OMEMO-encrypted file transfer /
+  aesgcm:// uploads); MAM-fetched history is not decrypted (ratchet state
+  moves forward); `mam_query` returns ciphertext stanzas' fallback text.

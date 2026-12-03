@@ -3,8 +3,9 @@
 [![CI](https://github.com/alcalin/xmpp-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/alcalin/xmpp-mcp/actions/workflows/ci.yml)
 
 An [MCP](https://modelcontextprotocol.io) server that lets an LLM operate over
-**XMPP** — send and receive direct and group-chat messages, manage presence and
-rosters, run service discovery, drive **XEP-0060 pubsub with XEP-0004 dynamic
+**XMPP** — send and receive direct and group-chat messages with **OMEMO
+end-to-end encryption (XEP-0384)**, handle contact requests and group
+invitations, manage presence and rosters, run service discovery, drive **XEP-0060 pubsub with XEP-0004 dynamic
 data forms** (read nodes, publish/fill forms, react to live events), and apply
 **XEP-0258 security labels**.
 
@@ -50,6 +51,12 @@ Common optional variables:
 | `XMPP_PORT` | `5222` | C2S port |
 | `XMPP_TLS_INSECURE` | `false` | Skip TLS cert checks (lab/self-signed only) |
 | `XMPP_NICK` | `xmpp-mcp` | Default MUC nickname |
+| `XMPP_CA_FILE` | — | PEM CA to trust for the server cert (private/lab CA; verification stays on) |
+| `XMPP_AUTO_AUTHORIZE` | `true` | Auto-accept contact requests; `false` queues them for `accept_contact_request` |
+| `XMPP_OMEMO_ENABLED` | `false` | OMEMO end-to-end encryption, on by default for every send when enabled |
+| `XMPP_OMEMO_STORE` | `$XDG_STATE_HOME/xmpp-mcp/omemo/<jid>.json` | Identity keys, sessions, trust — keep durable and private |
+| `XMPP_OMEMO_TRUST` | `btbv` | `btbv` (blind trust before verification) or `manual` |
+| `XMPP_OMEMO_REQUIRE` | `false` | Refuse to send anything unencrypted |
 | `OPENFIRE_BASE_URL` | — | Enables `of_*` tools, e.g. `http://openfire:9090` |
 | `OPENFIRE_SECRET_KEY` | — | Openfire REST API shared secret |
 | `OPENFIRE_ADMIN_USER` / `OPENFIRE_ADMIN_PASSWORD` | — | Alternative to the secret key |
@@ -94,15 +101,22 @@ If you built the standalone executable (see below), point `command` at
 
 | Tool | Description |
 |---|---|
-| `send_message` | Send a 1:1 chat message (optional XEP-0258 `security_label`) |
-| `get_recent_messages` | Drain buffered inbound messages |
+| `send_message` | Send a 1:1 chat message — OMEMO-encrypted by default when enabled (`encrypt`, optional XEP-0258 `security_label`) |
+| `get_recent_messages` | Drain buffered inbound messages (each says `encrypted` + sender device fingerprint/trust) |
+| `wait_for_messages` | Block until messages arrive (filter by sender/room); also reports pending requests/invitations |
 | `search_messages` | Non-destructive search over the inbox (by query/room/participant/since) — powers "who said X about Y" |
 | `mam_query` | Query server-side MUC history (XEP-0313); works on ejabberd, see notes for Openfire |
 | `join_room` / `leave_room` | Join / leave a MUC room |
-| `send_room_message` | Send to a joined MUC room (optional `security_label`) |
+| `send_room_message` | Send to a joined MUC room — OMEMO-encrypted for every member when enabled (optional `security_label`) |
+| `create_room` | Create a private group (members-only, non-anonymous, persistent) and invite people |
+| `invite_to_room` | Invite someone into a room (grants membership when we're owner/admin) |
+| `list_room_invitations` / `accept_room_invitation` / `decline_room_invitation` | Handle incoming room invitations (and see who declined ours) |
+| `list_room_members` / `destroy_room` | Affiliation lists; destroy a room we own |
 | `list_room_occupants` | Occupants of a joined room with role/affiliation |
 | `set_presence` | Set availability and status text |
-| `get_roster` / `add_contact` / `remove_contact` | Manage the contact list |
+| `get_roster` / `add_contact` / `remove_contact` | Manage the contact list (`add_contact` sends a contact request) |
+| `list_contact_requests` / `accept_contact_request` / `decline_contact_request` | Review incoming contact requests (`XMPP_AUTO_AUTHORIZE=false`) |
+| `omemo_status` / `omemo_list_devices` / `omemo_set_trust` | Own OMEMO identity, peers' device fingerprints, trust decisions (with fingerprint check) |
 | `discover_features` | XEP-0030 disco; reports XEP-0258 support |
 | `list_security_labels` | Fetch a destination's XEP-0258 label catalog (M-Link) |
 | `of_list_users` / `of_get_user` / `of_create_user` / `of_delete_user` | Openfire user admin |
@@ -136,6 +150,54 @@ for a publish → fill → read-back walkthrough.
 > the default `max_items=1` evicts a template as soon as someone submits.
 
 Resources: `xmpp://roster`, `xmpp://server-info`.
+
+### End-to-end encryption (OMEMO, XEP-0384)
+
+Set `XMPP_OMEMO_ENABLED=true` and every `send_message` / `send_room_message`
+is encrypted for all devices of the recipient(s) — the XMPP server relays and
+archives only ciphertext. Inbound OMEMO messages are decrypted transparently;
+each inbox record carries `encrypted: true` and `omemo: {device_id,
+fingerprint, trust}` for the sending device.
+
+- **Never a silent plaintext fallback.** If a recipient has no usable OMEMO
+  device the send fails; plaintext only goes out with an explicit
+  `encrypt=false` (refused entirely with `XMPP_OMEMO_REQUIRE=true`).
+- **Group chat** needs a private room (members-only + non-anonymous) so every
+  member's devices are known — `create_room` sets that up. Messages are
+  encrypted for all members, including offline ones.
+- **Trust.** Default is BTBV (as in Conversations): new devices are trusted
+  until you verify one device of that contact, after which new devices need an
+  explicit decision. `omemo_set_trust(..., fingerprint=...)` only changes trust
+  when the fingerprint matches what the peer reported over a trusted channel.
+  `XMPP_OMEMO_TRUST=manual` makes every new device an explicit decision.
+- **State.** Identity keys and ratchet sessions persist in `XMPP_OMEMO_STORE`
+  (JSON, `0600`). Keep it; losing it creates a new device identity. Never run
+  two instances on one store.
+- **Interop.** Uses legacy OMEMO (`eu.siacs.conversations.axolotl`), the version
+  Conversations, Gajim, Dino and Monal speak (slixmpp-omemo does not yet carry
+  bodies over OMEMO:2/SCE).
+
+#### OMEMO lab: ejabberd + several agents
+
+`deploy/ejabberd-e2e/` deploys a production-shaped ejabberd (STARTTLS
+required, private lab CA, PEP, MAM) to any Docker host over SSH and writes one
+env file per lab account:
+
+```bash
+ssh-add ~/.ssh/<key-for-host>            # deploy/verify use the ssh-agent
+python deploy/ejabberd-e2e/deploy.py --ssh user@host --domain xmpp.example.org
+python scripts/omemo_e2e_verify.py --ssh user@host       # 42 scripted checks
+python scripts/omemo_agents_demo.py --ssh user@host      # 3 real Claude agents
+```
+
+`omemo_e2e_verify.py` starts one `xmpp-mcp` process per agent (alice, bob,
+carol, dave) over MCP stdio and drives contact requests, fingerprint
+verification, 1:1 and offline chat, room creation, invitations
+(accept/decline/re-invite) and group chat — then copies the server's database
+and logs and asserts that none of the secret strings appear anywhere, while a
+deliberate plaintext control message does. `omemo_agents_demo.py` runs three
+independent Claude Code agents whose only tools are their own xmpp-mcp
+servers, coordinating a vote over encrypted 1:1 and group chat.
 
 ### Sending under an M-Link security label
 

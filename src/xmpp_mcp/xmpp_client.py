@@ -13,13 +13,19 @@ import logging
 import ssl
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree as ET
 
-from slixmpp import ClientXMPP
+from slixmpp import JID, ClientXMPP
 from slixmpp.exceptions import IqError, IqTimeout
+from slixmpp.xmlstream.handler import Callback
+from slixmpp.xmlstream.matcher import MatchXPath, StanzaPath
 
 from .config import Settings
 from .security_labels import SEC_LABEL_NS
+
+OMEMO_OLD_NS = "eu.siacs.conversations.axolotl"
 
 logger = logging.getLogger("xmpp_mcp.xmpp")
 
@@ -30,6 +36,37 @@ class XMPPError(RuntimeError):
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+MUC_USER_NS = "http://jabber.org/protocol/muc#user"
+DIRECT_INVITE_NS = "jabber:x:conference"
+EME_NS = "urn:xmpp:eme:0"
+# PEP nodes used internally by OMEMO; kept out of the pubsub event buffer.
+_INTERNAL_PEP_PREFIXES = ("eu.siacs.conversations.axolotl", "urn:xmpp:omemo:")
+
+# Room configuration applied by ``create_room``. Fields the server doesn't
+# offer are skipped. ``whois=anyone`` (non-anonymous) + members-only is what
+# XEP-0384 needs for OMEMO group chat: every participant must be able to see
+# every other participant's real JID to fetch their OMEMO devices.
+_PRIVATE_ROOM_CONFIG = {
+    "muc#roomconfig_membersonly": True,
+    "muc#roomconfig_whois": "anyone",
+    "muc#roomconfig_publicroom": False,
+    "muc#roomconfig_persistentroom": True,
+    "muc#roomconfig_allowinvites": False,
+    "muc#roomconfig_enablearchiving": True,
+    "mam": True,
+}
+
+
+def _is_invite(msg: Any) -> bool:
+    """True for XEP-0045 mediated or XEP-0249 direct invitation messages."""
+    xml = msg.xml
+    return (
+        xml.find(f"{{{MUC_USER_NS}}}x/{{{MUC_USER_NS}}}invite") is not None
+        or xml.find(f"{{{MUC_USER_NS}}}x/{{{MUC_USER_NS}}}decline") is not None
+        or xml.find(f"{{{DIRECT_INVITE_NS}}}x") is not None
+    )
 
 
 def _read_displaymarking(msg: Any) -> str | None:
@@ -62,6 +99,23 @@ class XMPPClient:
             maxlen=settings.xmpp_inbox_size
         )
         self._seen_pubsub_msg_ids: deque[str] = deque(maxlen=200)
+        # Inbound messages are decrypted/recorded by one worker task, in
+        # arrival order: OMEMO ratchets are stateful and must not be advanced
+        # by two concurrent handlers for the same session.
+        self._rx_queue: asyncio.Queue[Any] = asyncio.Queue()
+        self._rx_task: asyncio.Task[None] | None = None
+        # Pending inbound contact (presence-subscription) requests, bare JID ->
+        # request record. Only populated when XMPP_AUTO_AUTHORIZE=false.
+        self._contact_requests: dict[str, dict[str, Any]] = {}
+        self._outgoing_requests: set[str] = set()
+        # Pending inbound room invitations, room bare JID -> invitation record,
+        # plus declines of invitations *we* sent.
+        self._room_invites: dict[str, dict[str, Any]] = {}
+        self._invite_declines: deque[dict[str, Any]] = deque(maxlen=100)
+        # (room, jid) memberships we granted purely to deliver an invitation.
+        self._granted_by_invite: set[tuple[str, str]] = set()
+        # Pulsed whenever something an agent may be waiting for arrives.
+        self._activity = asyncio.Event()
 
         # XEPs every tool surface depends on. xep_0258 (security labels) is
         # registered separately in start() because it is our own plugin.
@@ -74,8 +128,26 @@ class XMPPClient:
             "xep_0004",
             "xep_0060",
             "xep_0313",  # MAM — historical room queries via the Monitoring plugin
+            "xep_0249",  # direct MUC invitations (inbound)
         ):
             self.xmpp.register_plugin(xep)
+
+        if settings.xmpp_omemo_enabled:
+            from . import omemo
+
+            store = (
+                Path(settings.xmpp_omemo_store).expanduser()
+                if settings.xmpp_omemo_store
+                else omemo.default_store_path(JID(settings.xmpp_jid).bare)
+            )
+            omemo.install(self.xmpp, store, settings.xmpp_omemo_trust)
+            logger.info("OMEMO enabled (store=%s, trust=%s)", store, settings.xmpp_omemo_trust)
+
+        if not settings.xmpp_auto_authorize:
+            # None = "ask": slixmpp neither accepts nor rejects, it just raises
+            # roster_subscription_request, which we queue for the agent.
+            self.xmpp.roster.auto_authorize = None
+            self.xmpp.roster.auto_subscribe = False
 
         if settings.xmpp_host:
             # When the caller pins an explicit host/port, slixmpp's default of
@@ -84,6 +156,10 @@ class XMPPClient:
             # parsed as XML by the server and the stream is reset before we
             # ever try STARTTLS. Pin to STARTTLS only.
             self.xmpp.enable_direct_tls = False
+
+        if settings.xmpp_ca_file:
+            # Pin a private CA (e.g. the lab CA) while keeping full verification.
+            self.xmpp.ca_certs = Path(settings.xmpp_ca_file).expanduser()
 
         if settings.xmpp_tls_insecure:
             logger.warning("XMPP_TLS_INSECURE is set — TLS certificate checks disabled")
@@ -112,6 +188,32 @@ class XMPPClient:
         # raised by xep_0045 for the same stanza, so subscribing to both
         # doubles every MUC line in the inbox. Subscribe once.
         self.xmpp.add_event_handler("message", self._on_message)
+        self.xmpp.add_event_handler(
+            "roster_subscription_request", self._on_subscription_request
+        )
+        self.xmpp.add_event_handler("groupchat_invite", self._on_muc_invite)
+        self.xmpp.add_event_handler("groupchat_direct_invite", self._on_direct_invite)
+        # The ``message`` event only fires for stanzas with a <body>. Two kinds
+        # of body-less messages matter to us and get raw stanza handlers:
+        #  * MUC invitation declines. (xep_0045's own ``groupchat_decline``
+        #    never fires for clients: it checks ``msg['from'] in
+        #    self.rooms.keys()`` but ``rooms`` is keyed by ``pfrom``.)
+        #  * OMEMO key-transport / heartbeat messages, which complete the
+        #    session handshake.
+        self.xmpp.register_handler(
+            Callback(
+                "xmpp-mcp MUC decline",
+                StanzaPath("message/muc/decline"),
+                self._on_muc_decline,
+            )
+        )
+        self.xmpp.register_handler(
+            Callback(
+                "xmpp-mcp bodyless OMEMO",
+                MatchXPath(f"{{jabber:client}}message/{{{OMEMO_OLD_NS}}}encrypted"),
+                self._on_bodyless_omemo,
+            )
+        )
         # Pubsub notification events. slixmpp fires `pubsub_publish` /
         # `pubsub_retract` once *per item*; the handler dedupes by msg id and
         # walks every item in one pass.
@@ -129,6 +231,8 @@ class XMPPClient:
     async def start(self) -> None:
         """Connect and block until the XMPP session is established."""
         s = self._settings
+        if self._rx_task is None:
+            self._rx_task = asyncio.create_task(self._rx_worker(), name="xmpp-rx")
         if s.xmpp_host:
             self.xmpp.connect(host=s.xmpp_host, port=s.xmpp_port)
         else:
@@ -140,6 +244,21 @@ class XMPPClient:
                 f"Timed out after {s.xmpp_connect_timeout}s establishing the XMPP session"
             ) from exc
         logger.info("XMPP session established as %s", self.xmpp.boundjid.full)
+        if self.omemo_enabled:
+            # Make sure our identity, bundle and device list are generated and
+            # published before any tool can try to encrypt or decrypt.
+            try:
+                await asyncio.wait_for(
+                    self.xmpp.plugin["xep_0384"].get_session_manager(),
+                    timeout=s.xmpp_connect_timeout,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise XMPPError(f"OMEMO initialisation failed: {exc!r}") from exc
+            own = await self.omemo_status()
+            logger.info(
+                "OMEMO ready: device %s, fingerprint %s",
+                own["device_id"], own["fingerprint"],
+            )
 
     async def stop(self) -> None:
         """Leave joined rooms and disconnect cleanly."""
@@ -149,6 +268,9 @@ class XMPPClient:
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 logger.debug("Failed to leave room %s during shutdown", room, exc_info=True)
         self._joined_rooms.clear()
+        if self._rx_task is not None:
+            self._rx_task.cancel()
+            self._rx_task = None
         try:
             await self.xmpp.disconnect()
         except Exception:  # noqa: BLE001
@@ -179,42 +301,237 @@ class XMPPClient:
             self._ready.set_exception(XMPPError(f"Connection failed: {reason}"))
 
     def _on_message(self, msg: Any) -> None:
-        # Direct chat/normal stanzas and groupchat stanzas both land here.
-        if msg["type"] in ("chat", "normal", "groupchat") and msg["body"]:
-            is_muc = msg["type"] == "groupchat"
-            self._inbox.append(
-                {
-                    "from": msg["from"].full,
-                    "to": msg["to"].full,
-                    "type": msg["type"],
-                    "body": msg["body"],
-                    "security_label": _read_displaymarking(msg),
-                    "timestamp": _now_iso(),
-                    # For groupchat the JID splits into room (.bare) and the
-                    # speaker's MUC nick (.resource). For 1:1 these stay None
-                    # so tools/search treat them uniformly.
-                    "room": msg["from"].bare if is_muc else None,
-                    "nick": msg["from"].resource if is_muc else None,
-                }
-            )
+        """Queue inbound chat/groupchat messages for the in-order worker."""
+        if msg["type"] not in ("chat", "normal", "groupchat"):
+            return
+        if _is_invite(msg):
+            return  # surfaced through list_room_invitations instead
+        if msg["body"] or self._is_omemo(msg):
+            # OMEMO key-transport / heartbeat messages have no body but must
+            # still be decrypted to complete the ratchet handshake.
+            self._rx_queue.put_nowait(msg)
+
+    def _on_bodyless_omemo(self, msg: Any) -> None:
+        # Messages *with* a body arrive through the ``message`` event already.
+        if not msg["body"] and self.omemo_enabled:
+            self._on_message(msg)
+
+    def _is_omemo(self, msg: Any) -> bool:
+        return self.omemo_enabled and bool(self.xmpp.plugin["xep_0384"].is_encrypted(msg))
+
+    async def _rx_worker(self) -> None:
+        while True:
+            msg = await self._rx_queue.get()
+            try:
+                await self._process_inbound(msg)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - one bad stanza must not kill the worker
+                logger.exception("Failed to process inbound message %s", msg["id"])
+
+    async def _process_inbound(self, msg: Any) -> None:
+        from .omemo import device_to_dict
+
+        is_muc = msg["type"] == "groupchat"
+        record: dict[str, Any] = {
+            "from": msg["from"].full,
+            "to": msg["to"].full,
+            "type": msg["type"],
+            "body": msg["body"],
+            "encrypted": False,
+            "security_label": _read_displaymarking(msg),
+            "timestamp": _now_iso(),
+            # For groupchat the JID splits into room (.bare) and the
+            # speaker's MUC nick (.resource). For 1:1 these stay None
+            # so tools/search treat them uniformly.
+            "room": msg["from"].bare if is_muc else None,
+            "nick": msg["from"].resource if is_muc else None,
+        }
+        delay = msg.get_plugin("delay", check=True)
+        if delay is not None and delay["stamp"]:
+            record["timestamp"] = delay["stamp"].isoformat()
+            record["delayed"] = True
+
+        if self._is_omemo(msg):
+            record["encrypted"] = True
+            xep = self.xmpp.plugin["xep_0384"]
+            try:
+                decrypted, device = await xep.decrypt_message(msg)
+            except Exception as exc:  # noqa: BLE001
+                if not msg["body"]:
+                    # Body-less OMEMO stanza (heartbeat / key transport) we
+                    # couldn't use — nothing a human would call a message.
+                    logger.debug("Dropping undecryptable OMEMO control message: %r", exc)
+                    return
+                logger.warning("OMEMO decryption failed for %s: %r", msg["from"], exc)
+                record["body"] = ""
+                record["decrypt_error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                body = decrypted["body"]
+                if not body:
+                    return  # OMEMO heartbeat / key transport
+                record["body"] = body
+                record["omemo"] = device_to_dict(device)
+                record["omemo"].pop("own", None)
+                # An encrypted body never carries a server-visible label, but a
+                # label element *outside* the envelope is still metadata.
+                record["security_label"] = _read_displaymarking(msg)
+        elif not msg["body"]:
+            return
+
+        self._inbox.append(record)
+        self._notify_activity()
+
+    def _notify_activity(self) -> None:
+        """Wake every ``wait_for_activity`` caller."""
+        self._activity.set()
+        self._activity = asyncio.Event()
+
+    async def wait_for_activity(self, timeout: float) -> bool:
+        """Block until a message / invitation / contact request arrives."""
+        try:
+            await asyncio.wait_for(self._activity.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def wait_for_messages(
+        self,
+        timeout: float,
+        from_jid: str | None = None,
+        room: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Drain matching messages, waiting up to ``timeout`` s for the first one."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            got = self.drain_inbox(from_jid=from_jid, room=room, limit=limit)
+            if got:
+                return got
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return []
+            await self.wait_for_activity(remaining)
 
     # --- messaging ------------------------------------------------------------
 
-    def send_chat(self, to: str, body: str, label: Any = None) -> None:
-        """Send a 1:1 chat message. ``label`` is an optional raw XEP-0258 element."""
+    @property
+    def omemo_enabled(self) -> bool:
+        return self._settings.xmpp_omemo_enabled
+
+    def resolve_encrypt(self, encrypt: bool | None) -> bool:
+        """Apply the OMEMO policy to a per-call ``encrypt`` flag.
+
+        ``None`` means "use the default": encrypt whenever OMEMO is enabled.
+        """
+        s = self._settings
+        if encrypt is None:
+            return s.xmpp_omemo_enabled
+        if encrypt and not s.xmpp_omemo_enabled:
+            raise XMPPError("encrypt=true requested but OMEMO is disabled (set XMPP_OMEMO_ENABLED=true)")
+        if not encrypt and s.xmpp_omemo_require:
+            raise XMPPError("Plaintext sending is disabled by XMPP_OMEMO_REQUIRE=true")
+        return encrypt
+
+    async def _omemo_encrypt(self, msg: Any, recipients: set[str]) -> tuple[Any, list[str]]:
+        """Encrypt ``msg`` for every OMEMO device of ``recipients`` (bare JIDs).
+
+        Returns the encrypted stanza and a list of non-fatal warnings (e.g. one
+        of several devices of a recipient had a broken bundle). Fails — rather
+        than silently falling back to plaintext — if any recipient has no
+        usable device.
+        """
+        from omemo.session_manager import NoEligibleDevices, TrustDecisionFailed
+
+        xep = self.xmpp.plugin["xep_0384"]
+        # Device lists of mutual contacts stay fresh via PEP +notify. For
+        # everyone else slixmpp-omemo relies on an explicit pubsub
+        # subscription, whose notifications ejabberd stamps with the pubsub
+        # component as sender (the owner is lost, so they're ignored). Re-fetch
+        # those lists so a peer's new/removed devices are always honoured.
+        roster = self.xmpp.client_roster
+        sm = await xep.get_session_manager()
+        stale: set[JID] = set()
+        for j in recipients:
+            mutual = roster.has_jid(j) and roster[j]["subscription"] == "both"
+            # Even for mutual contacts the PEP push can lag right after the
+            # subscription was approved — fetch if we know no device yet.
+            if not mutual or not await sm.get_device_information(j):
+                stale.add(JID(j))
+        if stale:
+            try:
+                await xep.refresh_device_lists(stale, force_download=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("OMEMO device list refresh failed: %r", exc)
+        try:
+            encrypted, errors = await xep.encrypt_message(msg, {JID(j) for j in recipients})
+        except NoEligibleDevices as exc:
+            who = ", ".join(sorted(exc.bare_jids))
+            raise XMPPError(
+                f"No usable OMEMO device for {who}: they have not published OMEMO "
+                "keys, or every device is distrusted. Message NOT sent."
+            ) from exc
+        except TrustDecisionFailed as exc:
+            raise XMPPError(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise XMPPError(f"OMEMO encryption failed: {type(exc).__name__}: {exc}") from exc
+        if encrypted is None:
+            raise XMPPError("OMEMO encryption produced no message (empty body?)")
+        # XEP-0380 hint so non-OMEMO clients can explain the fallback body.
+        eme = ET.Element(f"{{{EME_NS}}}encryption", namespace=OMEMO_OLD_NS, name="OMEMO")
+        encrypted.append(eme)
+        warnings = [
+            f"{e.bare_jid} device {e.device_id}: {type(e.exception).__name__}"
+            for e in errors
+        ]
+        for w in warnings:
+            logger.warning("OMEMO encryption warning: %s", w)
+        return encrypted, warnings
+
+    async def send_chat(
+        self, to: str, body: str, label: Any = None, encrypt: bool = False
+    ) -> dict[str, Any]:
+        """Send a 1:1 chat message, optionally OMEMO-encrypted.
+
+        ``label`` is an optional raw XEP-0258 element. It is attached *outside*
+        the OMEMO envelope so a label-enforcing server (M-Link) can still apply
+        its policy — the label is metadata, the body stays end-to-end.
+        """
         msg = self.xmpp.make_message(mto=to, mbody=body, mtype="chat")
+        warnings: list[str] = []
+        if encrypt:
+            msg, warnings = await self._omemo_encrypt(msg, {JID(to).bare})
         if label is not None:
             msg.appendxml(label)
         msg.send()
+        return {"id": msg["id"], "encrypted": encrypt, "warnings": warnings}
 
-    def send_groupchat(self, room: str, body: str, label: Any = None) -> None:
-        """Send a message to a MUC room. ``label`` is an optional raw XEP-0258 element."""
+    async def send_groupchat(
+        self, room: str, body: str, label: Any = None, encrypt: bool = False
+    ) -> dict[str, Any]:
+        """Send a message to a MUC room, optionally OMEMO-encrypted for all members."""
         if room not in self._joined_rooms:
             raise XMPPError(f"Not joined to room {room} — call join_room first")
         msg = self.xmpp.make_message(mto=room, mbody=body, mtype="groupchat")
+        warnings: list[str] = []
+        recipients: list[str] = []
+        if encrypt:
+            recipients = sorted(await self.room_member_jids(room))
+            if not recipients:
+                raise XMPPError(
+                    f"No other members in {room} to encrypt for — invite someone first"
+                )
+            msg, warnings = await self._omemo_encrypt(msg, set(recipients))
         if label is not None:
             msg.appendxml(label)
         msg.send()
+        return {
+            "id": msg["id"],
+            "encrypted": encrypt,
+            "recipients": recipients,
+            "warnings": warnings,
+        }
 
     def search_inbox(
         self,
@@ -257,25 +574,35 @@ class XMPPClient:
                 break
         return results
 
-    def drain_inbox(self, from_jid: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
-        """Return and remove buffered inbound messages (newest last).
+    def drain_inbox(
+        self,
+        from_jid: str | None = None,
+        limit: int = 20,
+        room: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return and remove buffered inbound messages (oldest first).
 
-        If ``from_jid`` is given, only messages whose sender's bare JID matches
-        are drained; others stay in the buffer.
+        ``from_jid`` keeps only messages whose sender's bare JID matches (for
+        a room that's the room JID — use ``room`` for clarity); others stay in
+        the buffer.
         """
-        if from_jid is None:
-            picked = list(self._inbox)[-limit:]
+        if from_jid is None and room is None:
+            picked = list(self._inbox)[:limit]
             for item in picked:
                 self._inbox.remove(item)
             return picked
 
         matched: list[dict[str, Any]] = []
         for item in list(self._inbox):
-            if item["from"].split("/")[0] == from_jid:
-                matched.append(item)
-                self._inbox.remove(item)
-                if len(matched) >= limit:
-                    break
+            sender = item["from"].split("/")[0]
+            if from_jid is not None and sender != from_jid:
+                continue
+            if room is not None and item.get("room") != room:
+                continue
+            matched.append(item)
+            self._inbox.remove(item)
+            if len(matched) >= limit:
+                break
         return matched
 
     # --- presence & roster ----------------------------------------------------
@@ -295,18 +622,71 @@ class XMPPClient:
                     "jid": jid,
                     "name": item["name"] or "",
                     "subscription": item["subscription"],
+                    "pending_out": bool(item["pending_out"]),
+                    "pending_in": bool(item["pending_in"]),
                     "groups": list(item["groups"] or []),
                 }
             )
         return contacts
 
+    # --- contact requests (presence subscriptions) ----------------------------
+
+    def _on_subscription_request(self, pres: Any) -> None:
+        if self._settings.xmpp_auto_authorize:
+            return  # slixmpp already accepted it
+        bare = pres["from"].bare
+        item = self.xmpp.client_roster[bare]
+        if bare in self._outgoing_requests or item["to"] or item["pending_out"]:
+            # We asked to see *their* presence first — the reciprocal request
+            # is expected; approve it like mainstream clients do.
+            item.authorize()
+            logger.info("Auto-approved reciprocal contact request from %s", bare)
+            return
+        self._contact_requests[bare] = {
+            "jid": bare,
+            "status": pres["status"] or None,
+            "timestamp": _now_iso(),
+        }
+        logger.info("Contact request from %s queued for review", bare)
+        self._notify_activity()
+
+    def list_contact_requests(self) -> list[dict[str, Any]]:
+        """Pending inbound presence-subscription requests (oldest first)."""
+        return [dict(r) for r in self._contact_requests.values()]
+
+    def accept_contact_request(self, jid: str, subscribe_back: bool = True) -> dict[str, Any]:
+        """Approve ``jid``'s subscription request (and optionally request theirs)."""
+        bare = JID(jid).bare
+        item = self.xmpp.client_roster[bare]
+        item.authorize()  # sends <presence type='subscribed'/>
+        subscribed_back = False
+        if subscribe_back and not item["to"]:
+            item.subscribe()
+            subscribed_back = True
+        was_pending = self._contact_requests.pop(bare, None) is not None
+        return {"jid": bare, "accepted": True, "was_pending": was_pending,
+                "subscribed_back": subscribed_back}
+
+    def decline_contact_request(self, jid: str) -> dict[str, Any]:
+        """Refuse ``jid``'s subscription request."""
+        bare = JID(jid).bare
+        self.xmpp.client_roster[bare].unauthorize()  # <presence type='unsubscribed'/>
+        was_pending = self._contact_requests.pop(bare, None) is not None
+        return {"jid": bare, "declined": True, "was_pending": was_pending}
+
     async def add_contact(self, jid: str, name: str | None = None) -> None:
         """Add a roster entry and send a subscription request."""
+        bare = JID(jid).bare
         try:
-            self.xmpp.send_presence_subscription(pto=jid)
-            await self.xmpp.client_roster.update(jid, name=name, subscription="both")
+            await self.xmpp.client_roster.update(bare, name=name)
         except (IqError, IqTimeout) as exc:
             raise XMPPError(f"Failed to add contact {jid}: {exc}") from exc
+        self._outgoing_requests.add(bare)
+        item = self.xmpp.client_roster[bare]
+        item.subscribe()  # <presence type='subscribe'/>, marks pending_out
+        if bare in self._contact_requests:
+            # They already asked us: adding them back is consent.
+            self.accept_contact_request(bare, subscribe_back=False)
 
     async def remove_contact(self, jid: str) -> None:
         """Remove a roster entry and unsubscribe."""
@@ -357,7 +737,7 @@ class XMPPClient:
                     "nick": nick,
                     "role": muc.get_jid_property(room, nick, "role"),
                     "affiliation": muc.get_jid_property(room, nick, "affiliation"),
-                    "jid": muc.get_jid_property(room, nick, "jid") or "",
+                    "jid": str(muc.get_jid_property(room, nick, "jid") or ""),
                 }
             )
         return occupants
@@ -365,6 +745,309 @@ class XMPPClient:
     @property
     def joined_rooms(self) -> list[str]:
         return list(self._joined_rooms)
+
+    async def room_member_jids(self, room: str) -> set[str]:
+        """Real bare JIDs of everyone in/affiliated with ``room``, minus us.
+
+        Union of current occupants (needs a non-anonymous room) and the
+        owner/admin/member affiliation lists (members who are offline right now
+        still need to be able to decrypt the archive / their offline copy).
+        """
+        if room not in self._joined_rooms:
+            raise XMPPError(f"Not joined to room {room} — call join_room first")
+        muc = self.xmpp.plugin["xep_0045"]
+        me = self.xmpp.boundjid.bare
+        jids: set[str] = set()
+        for nick in muc.get_roster(room):
+            real = muc.get_jid_property(room, nick, "jid")
+            if not real:
+                raise XMPPError(
+                    f"{room} hides occupants' real JIDs (semi-anonymous room) — OMEMO "
+                    "group chat needs a non-anonymous room (create_room sets this up)"
+                )
+            jids.add(JID(real).bare)
+        for affiliation in ("owner", "admin", "member"):
+            try:
+                for j in await muc.get_affiliation_list(room, affiliation):
+                    jids.add(JID(j).bare)
+            except (IqError, IqTimeout):
+                # Non-admins may not read affiliation lists; occupants suffice.
+                logger.debug("Cannot read %s list of %s", affiliation, room)
+        jids.discard(me)
+        return jids
+
+    async def list_room_members(self, room: str) -> dict[str, list[str]]:
+        """Return the owner/admin/member affiliation lists of ``room``."""
+        muc = self.xmpp.plugin["xep_0045"]
+        out: dict[str, list[str]] = {}
+        for affiliation in ("owner", "admin", "member"):
+            try:
+                out[affiliation] = sorted(
+                    JID(j).bare for j in await muc.get_affiliation_list(room, affiliation)
+                )
+            except (IqError, IqTimeout) as exc:
+                raise XMPPError(f"Cannot read {affiliation} list of {room}: {exc}") from exc
+        return out
+
+    async def _join_wait_presence(self, room: str, nick: str) -> Any:
+        """Join and wait only for our self-presence (not the subject).
+
+        A freshly created room is *locked* until its owner submits the config
+        form, and some servers send no subject until then — so the stock
+        ``join_muc_wait`` (which also waits for the subject) can hang.
+        """
+        muc = self.xmpp.plugin["xep_0045"]
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+
+        def done(pres: Any) -> None:
+            if not fut.done():
+                fut.set_result(pres)
+
+        stanza = muc.make_join_stanza(room=JID(room), nick=nick, maxstanzas=0)
+        muc.rooms[None][JID(room)] = {}
+        muc.our_nicks[None][JID(room)] = nick
+        with self.xmpp.event_handler(f"muc::{room}::self-presence", done), \
+                self.xmpp.event_handler(f"muc::{room}::presence-error", done):
+            stanza.send()
+            pres = await asyncio.wait_for(fut, timeout=self._settings.xmpp_connect_timeout)
+        if pres["type"] == "error":
+            raise XMPPError(f"Failed to join {room}: {pres['error']['condition']}")
+        return pres
+
+    async def create_room(
+        self,
+        room: str,
+        nick: str | None = None,
+        name: str | None = None,
+        description: str | None = None,
+        invitees: list[str] | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a private (members-only, non-anonymous, persistent) room.
+
+        That shape is what OMEMO group chat requires. The creator becomes
+        owner; every ``invitees`` JID is made a member and sent an invitation.
+        """
+        nick = nick or self._settings.xmpp_nick
+        if room in self._joined_rooms:
+            raise XMPPError(f"Already joined to {room}")
+        muc = self.xmpp.plugin["xep_0045"]
+        pres = await self._join_wait_presence(room, nick)
+        codes = {int(c) for c in pres["muc"]["status_codes"]} if pres["muc"] else set()
+        created = 201 in codes
+        affiliation = pres["muc"]["affiliation"]
+        self._joined_rooms[room] = nick
+        if not created and affiliation != "owner":
+            raise XMPPError(
+                f"{room} already exists and we are not its owner (affiliation={affiliation})"
+            )
+
+        wanted: dict[str, Any] = dict(_PRIVATE_ROOM_CONFIG)
+        if name:
+            wanted["muc#roomconfig_roomname"] = name
+        if description:
+            wanted["muc#roomconfig_roomdesc"] = description
+        try:
+            form = await muc.get_room_config(room)
+            fields = form.get_fields()
+            submit = self.xmpp.plugin["xep_0004"].make_form(ftype="submit")
+            submit.add_field(
+                var="FORM_TYPE", ftype="hidden",
+                value="http://jabber.org/protocol/muc#roomconfig",
+            )
+            applied: dict[str, Any] = {}
+            for var, value in wanted.items():
+                if var in fields:
+                    submit.add_field(var=var, ftype=fields[var]["type"], value=value)
+                    applied[var] = value
+            await muc.set_room_config(room, submit)
+        except (IqError, IqTimeout, ValueError) as exc:
+            raise XMPPError(f"Failed to configure {room}: {exc}") from exc
+
+        invited = []
+        for jid in invitees or []:
+            invited.append(await self.invite_to_room(room, jid, reason=reason))
+        return {
+            "room": room,
+            "nick": nick,
+            "created": created,
+            "config": applied,
+            "invited": invited,
+        }
+
+    async def invite_to_room(self, room: str, jid: str, reason: str | None = None) -> dict[str, Any]:
+        """Grant ``jid`` membership (if we can) and send a mediated invitation."""
+        if room not in self._joined_rooms:
+            raise XMPPError(f"Not joined to room {room} — call join_room first")
+        muc = self.xmpp.plugin["xep_0045"]
+        bare = JID(jid).bare
+        member = False
+        try:
+            await muc.set_affiliation(room, "member", jid=bare)
+            member = True
+            self._granted_by_invite.add((room, bare))
+        except (IqError, IqTimeout) as exc:
+            # Not an owner/admin: rely on the room letting occupants invite.
+            logger.info("Could not make %s a member of %s: %s", bare, room, exc)
+        muc.invite(room, bare, reason or "")
+        return {"room": room, "jid": bare, "member": member, "invited": True}
+
+    async def destroy_room(self, room: str, reason: str | None = None) -> None:
+        """Destroy a room we own."""
+        try:
+            await self.xmpp.plugin["xep_0045"].destroy(room, reason or "")
+        except (IqError, IqTimeout) as exc:
+            raise XMPPError(f"Failed to destroy {room}: {exc}") from exc
+        self._joined_rooms.pop(room, None)
+
+    # --- room invitations -----------------------------------------------------
+
+    def _on_muc_invite(self, msg: Any) -> None:
+        invite = msg["muc"]["invite"]
+        room = msg["from"].bare
+        self._room_invites[room] = {
+            "room": room,
+            "from": JID(invite["from"]).bare if invite["from"] else None,
+            "reason": invite["reason"] or None,
+            "password": invite["password"] or None,
+            "kind": "mediated",
+            "timestamp": _now_iso(),
+        }
+        logger.info("Invitation to %s from %s", room, invite["from"])
+        self._notify_activity()
+
+    def _on_direct_invite(self, msg: Any) -> None:
+        if msg.xml.find(f"{{{MUC_USER_NS}}}x/{{{MUC_USER_NS}}}invite") is not None:
+            # ejabberd decorates *mediated* invites with a legacy
+            # jabber:x:conference element too; _on_muc_invite owns those.
+            return
+        inv = msg["groupchat_invite"]
+        room = JID(inv["jid"]).bare
+        self._room_invites[room] = {
+            "room": room,
+            "from": msg["from"].bare,
+            "reason": inv["reason"] or None,
+            "password": inv["password"] or None,
+            "kind": "direct",
+            "timestamp": _now_iso(),
+        }
+        self._notify_activity()
+
+    def _on_muc_decline(self, msg: Any) -> None:
+        decline = msg["muc"]["decline"]
+        room = msg["from"].bare
+        who = JID(decline["from"]).bare if decline["from"] else None
+        record = {
+            "room": room,
+            "from": who,
+            "reason": decline["reason"] or None,
+            "timestamp": _now_iso(),
+            "membership_revoked": False,
+        }
+        self._invite_declines.append(record)
+        self._notify_activity()
+        if who and (room, who) in self._granted_by_invite:
+            # The membership only existed to let them accept; revoke it so
+            # group messages are no longer encrypted for someone who said no.
+            self._granted_by_invite.discard((room, who))
+            asyncio.ensure_future(self._revoke_membership(room, who, record))
+
+    async def _revoke_membership(self, room: str, jid: str, record: dict[str, Any]) -> None:
+        try:
+            await self.xmpp.plugin["xep_0045"].set_affiliation(room, "none", jid=jid)
+            record["membership_revoked"] = True
+        except (IqError, IqTimeout) as exc:
+            logger.info("Could not revoke membership of %s in %s: %s", jid, room, exc)
+
+    def list_room_invitations(self) -> dict[str, Any]:
+        return {
+            "invitations": [dict(i) for i in self._room_invites.values()],
+            "declined_by_invitees": [dict(d) for d in self._invite_declines],
+        }
+
+    async def accept_room_invitation(self, room: str, nick: str | None = None) -> dict[str, Any]:
+        room = JID(room).bare
+        self._room_invites.pop(room, None)
+        return await self.join_room(room, nick=nick)
+
+    def decline_room_invitation(self, room: str, reason: str | None = None) -> dict[str, Any]:
+        room = JID(room).bare
+        invite = self._room_invites.pop(room, None)
+        if invite is None:
+            raise XMPPError(f"No pending invitation to {room}")
+        if invite["kind"] == "mediated" and invite["from"]:
+            self.xmpp.plugin["xep_0045"].decline(room, invite["from"], reason or "")
+        return {"room": room, "declined": True, "notified": invite["kind"] == "mediated"}
+
+    # --- OMEMO introspection & trust -----------------------------------------
+
+    def _omemo(self) -> Any:
+        if not self.omemo_enabled:
+            raise XMPPError("OMEMO is disabled (set XMPP_OMEMO_ENABLED=true)")
+        return self.xmpp.plugin["xep_0384"]
+
+    async def omemo_status(self) -> dict[str, Any]:
+        from .omemo import device_to_dict
+
+        xep = self._omemo()
+        sm = await xep.get_session_manager()
+        own, others = await sm.get_own_device_information()
+        out = device_to_dict(own, own=True)
+        out["store"] = str(xep.storage.path)
+        out["trust_mode"] = self._settings.xmpp_omemo_trust
+        out["require_encryption"] = self._settings.xmpp_omemo_require
+        out["other_own_devices"] = [device_to_dict(d) for d in sorted(others, key=lambda d: d.device_id)]
+        return out
+
+    async def omemo_devices(self, jid: str, refresh: bool = True) -> list[dict[str, Any]]:
+        from .omemo import device_to_dict
+
+        xep = self._omemo()
+        sm = await xep.get_session_manager()
+        bare = JID(jid).bare
+        if bare == self.xmpp.boundjid.bare:
+            own, others = await sm.get_own_device_information()
+            return [device_to_dict(own, own=True)] + [
+                device_to_dict(d) for d in sorted(others, key=lambda d: d.device_id)
+            ]
+        if refresh:
+            try:
+                await xep.refresh_device_lists({JID(bare)}, force_download=True)
+            except Exception as exc:  # noqa: BLE001
+                raise XMPPError(f"Failed to fetch OMEMO devices of {bare}: {exc!r}") from exc
+        devices = await sm.get_device_information(bare)
+        return [device_to_dict(d) for d in sorted(devices, key=lambda d: d.device_id)]
+
+    async def omemo_set_trust(
+        self, jid: str, device_id: int, trust: str, fingerprint: str | None = None
+    ) -> dict[str, Any]:
+        from .omemo import TRUST_LEVELS, device_to_dict, format_fingerprint
+
+        level = TRUST_LEVELS.get(trust.lower())
+        if level is None:
+            raise XMPPError(f"trust must be one of {sorted(TRUST_LEVELS)}")
+        xep = self._omemo()
+        sm = await xep.get_session_manager()
+        bare = JID(jid).bare
+        devices = {d.device_id: d for d in await sm.get_device_information(bare)}
+        device = devices.get(int(device_id))
+        if device is None:
+            raise XMPPError(
+                f"Unknown OMEMO device {device_id} for {bare} (known: {sorted(devices)}); "
+                "call omemo_list_devices first"
+            )
+        if fingerprint is not None:
+            norm = lambda f: "".join(f.split()).lower()  # noqa: E731
+            actual = format_fingerprint(device.identity_key)
+            if norm(fingerprint) != norm(actual):
+                raise XMPPError(
+                    f"Fingerprint mismatch for {bare} device {device_id}: expected "
+                    f"{fingerprint!r}, device has {actual!r}. Trust NOT changed."
+                )
+        await sm.set_trust(bare, device.identity_key, level.value)
+        updated = {d.device_id: d for d in await sm.get_device_information(bare)}[device.device_id]
+        return device_to_dict(updated)
 
     # --- pubsub event capture -------------------------------------------------
 
@@ -378,11 +1061,12 @@ class XMPPClient:
         slixmpp fires the event once per item, with the *full* msg attached on
         every fire — so we dedupe by msg id and process all items in one pass.
         """
-        msg_id = msg["id"] or ""
-        if msg_id and msg_id in self._seen_pubsub_msg_ids:
+        # PEP notifications (e.g. ejabberd's) often carry no id — fall back to
+        # the stanza content so per-item re-fires are still deduped.
+        msg_id = msg["id"] or f"xml:{hash(str(msg))}"
+        if msg_id in self._seen_pubsub_msg_ids:
             return
-        if msg_id:
-            self._seen_pubsub_msg_ids.append(msg_id)
+        self._seen_pubsub_msg_ids.append(msg_id)
 
         # Lazy imports — security_labels is already imported, but data_forms
         # is only needed for pubsub-event payload parsing.
@@ -393,10 +1077,16 @@ class XMPPClient:
             node = msg["pubsub_event"]["items"]["node"]
         except Exception:  # noqa: BLE001
             node = ""
+        if node.startswith(_INTERNAL_PEP_PREFIXES):
+            return  # OMEMO key-distribution traffic, handled by xep_0384
 
         from xml.etree import ElementTree as etree
 
-        for item in msg["pubsub_event"]["items"]:
+        # Iterate a *snapshot*: slixmpp stanza iteration keeps its cursor on the
+        # stanza object itself, and xep_0060 is iterating this very ``items``
+        # element while it fires us once per item. Iterating it again here
+        # would reset that shared cursor and spin xep_0060 forever.
+        for item in list(msg["pubsub_event"]["items"].iterables):
             if item.name == "item":
                 kind = "publish"
                 payload = item["payload"]

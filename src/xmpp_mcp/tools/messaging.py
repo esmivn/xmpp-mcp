@@ -17,7 +17,7 @@ def register(mcp: FastMCP) -> None:
     """Register direct-messaging tools on the FastMCP app."""
 
     @mcp.tool
-    def send_message(
+    async def send_message(
         ctx: Context,
         to: Annotated[str, Field(description="Recipient bare JID, e.g. alice@example.com")],
         body: Annotated[str, Field(description="Message text to send")],
@@ -31,11 +31,25 @@ def register(mcp: FastMCP) -> None:
                 )
             ),
         ] = None,
+        encrypt: Annotated[
+            bool | None,
+            Field(
+                description=(
+                    "OMEMO end-to-end encryption. Omit to use the default (encrypt "
+                    "whenever OMEMO is enabled). The message is never silently sent "
+                    "in plaintext: if encryption is requested and the recipient has "
+                    "no usable OMEMO device, the call fails."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Send a 1:1 chat message to an XMPP user.
 
-        For M-Link servers that enforce security labels, pass `security_label`
-        with a selector obtained from `list_security_labels`.
+        With OMEMO enabled (XMPP_OMEMO_ENABLED=true) the body is end-to-end
+        encrypted for every device of the recipient (and our own other
+        devices); the server only relays ciphertext. For M-Link servers that
+        enforce security labels, pass `security_label` with a selector
+        obtained from `list_security_labels`.
         """
         xmpp = get_xmpp(ctx)
         label = None
@@ -45,10 +59,11 @@ def register(mcp: FastMCP) -> None:
             except SecurityLabelError as exc:
                 raise ToolError(str(exc)) from exc
         try:
-            xmpp.send_chat(to, body, label=label)
+            do_encrypt = xmpp.resolve_encrypt(encrypt)
+            result = await xmpp.send_chat(to, body, label=label, encrypt=do_encrypt)
         except XMPPError as exc:
             raise ToolError(str(exc)) from exc
-        return {"sent": True, "to": to, "security_label": security_label}
+        return {"sent": True, "to": to, "security_label": security_label, **result}
 
     @mcp.tool
     def search_messages(
@@ -109,7 +124,47 @@ def register(mcp: FastMCP) -> None:
 
         Messages are removed from the buffer once returned. Includes the XEP-0258
         display marking under `security_label` when the sender applied one.
+        `encrypted` tells whether the message arrived OMEMO-encrypted; if so,
+        `omemo` carries the sending device id, fingerprint and trust level
+        (or `decrypt_error` if it could not be decrypted).
         """
         xmpp = get_xmpp(ctx)
         messages = xmpp.drain_inbox(from_jid=from_jid, limit=limit)
         return {"count": len(messages), "messages": messages}
+
+    @mcp.tool
+    async def wait_for_messages(
+        ctx: Context,
+        timeout_seconds: Annotated[
+            float, Field(description="How long to wait for the first message", ge=0, le=600)
+        ] = 30,
+        from_jid: Annotated[
+            str | None, Field(description="Only messages from this bare JID (1:1)")
+        ] = None,
+        room: Annotated[
+            str | None, Field(description="Only messages from this room (bare room JID)")
+        ] = None,
+        limit: Annotated[
+            int, Field(description="Maximum number of messages to return", ge=1, le=200)
+        ] = 20,
+    ) -> dict[str, Any]:
+        """Block until new inbound messages arrive (or the timeout passes), then return them.
+
+        Like `get_recent_messages` (messages are removed from the buffer once
+        returned) but waits instead of returning empty — the efficient way for
+        an agent to hold a conversation. The response also reports pending
+        contact requests and room invitations, so one call covers "anything
+        new for me?".
+        """
+        xmpp = get_xmpp(ctx)
+        messages = await xmpp.wait_for_messages(
+            timeout_seconds, from_jid=from_jid, room=room, limit=limit
+        )
+        invites = xmpp.list_room_invitations()
+        return {
+            "count": len(messages),
+            "messages": messages,
+            "timed_out": not messages,
+            "pending_contact_requests": xmpp.list_contact_requests(),
+            "pending_room_invitations": invites["invitations"],
+        }

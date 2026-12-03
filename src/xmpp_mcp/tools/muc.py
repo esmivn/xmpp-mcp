@@ -48,7 +48,7 @@ def register(mcp: FastMCP) -> None:
         return {"left": True, "room": room_jid}
 
     @mcp.tool
-    def send_room_message(
+    async def send_room_message(
         ctx: Context,
         room_jid: Annotated[str, Field(description="Room JID to send to (must be joined)")],
         body: Annotated[str, Field(description="Message text to send to the room")],
@@ -61,8 +61,18 @@ def register(mcp: FastMCP) -> None:
                 )
             ),
         ] = None,
+        encrypt: Annotated[
+            bool | None,
+            Field(
+                description=(
+                    "OMEMO end-to-end encryption for every room member. Omit to use "
+                    "the default (encrypt whenever OMEMO is enabled). Needs a private "
+                    "room (members-only, non-anonymous) — create one with create_room."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
-        """Send a message to a joined MUC room, optionally with an M-Link security label."""
+        """Send a message to a joined MUC room, optionally OMEMO-encrypted and/or labelled."""
         xmpp = get_xmpp(ctx)
         label = None
         if security_label:
@@ -71,10 +81,11 @@ def register(mcp: FastMCP) -> None:
             except SecurityLabelError as exc:
                 raise ToolError(str(exc)) from exc
         try:
-            xmpp.send_groupchat(room_jid, body, label=label)
+            do_encrypt = xmpp.resolve_encrypt(encrypt)
+            result = await xmpp.send_groupchat(room_jid, body, label=label, encrypt=do_encrypt)
         except XMPPError as exc:
             raise ToolError(str(exc)) from exc
-        return {"sent": True, "room": room_jid, "security_label": security_label}
+        return {"sent": True, "room": room_jid, "security_label": security_label, **result}
 
     @mcp.tool
     def list_room_occupants(
@@ -88,3 +99,111 @@ def register(mcp: FastMCP) -> None:
         except XMPPError as exc:
             raise ToolError(str(exc)) from exc
         return {"room": room_jid, "count": len(occupants), "occupants": occupants}
+
+    @mcp.tool
+    async def create_room(
+        ctx: Context,
+        room_jid: Annotated[
+            str, Field(description="JID of the new room, e.g. project-x@conference.example.com")
+        ],
+        invitees: Annotated[
+            list[str] | None,
+            Field(description="Bare JIDs to make members and invite right away"),
+        ] = None,
+        name: Annotated[str | None, Field(description="Human-readable room name")] = None,
+        description: Annotated[str | None, Field(description="Room description")] = None,
+        nick: Annotated[
+            str | None, Field(description="Our nickname in the room. Defaults to XMPP_NICK.")
+        ] = None,
+        reason: Annotated[
+            str | None, Field(description="Text included with the invitations")
+        ] = None,
+    ) -> dict[str, Any]:
+        """Create a private group chat and invite people into it.
+
+        The room is persistent, members-only and non-anonymous (real JIDs
+        visible to members) — the configuration OMEMO group encryption
+        requires. We become its owner. Invitees are granted membership and
+        receive an invitation they can accept with `accept_room_invitation`.
+        """
+        xmpp = get_xmpp(ctx)
+        try:
+            return await xmpp.create_room(
+                room_jid, nick=nick, name=name, description=description,
+                invitees=invitees, reason=reason,
+            )
+        except XMPPError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool
+    async def invite_to_room(
+        ctx: Context,
+        room_jid: Annotated[str, Field(description="Room JID (must be joined)")],
+        jid: Annotated[str, Field(description="Bare JID of the person to invite")],
+        reason: Annotated[str | None, Field(description="Optional invitation text")] = None,
+    ) -> dict[str, Any]:
+        """Invite someone into a room (granting membership when we are owner/admin)."""
+        xmpp = get_xmpp(ctx)
+        try:
+            return await xmpp.invite_to_room(room_jid, jid, reason=reason)
+        except XMPPError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool
+    def list_room_invitations(ctx: Context) -> dict[str, Any]:
+        """List pending invitations to rooms, plus declines of invitations we sent."""
+        return get_xmpp(ctx).list_room_invitations()
+
+    @mcp.tool
+    async def accept_room_invitation(
+        ctx: Context,
+        room_jid: Annotated[str, Field(description="Room JID from list_room_invitations")],
+        nick: Annotated[
+            str | None, Field(description="Nickname to use. Defaults to XMPP_NICK.")
+        ] = None,
+    ) -> dict[str, Any]:
+        """Accept a room invitation by joining the room."""
+        xmpp = get_xmpp(ctx)
+        try:
+            return await xmpp.accept_room_invitation(room_jid, nick=nick)
+        except XMPPError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool
+    def decline_room_invitation(
+        ctx: Context,
+        room_jid: Annotated[str, Field(description="Room JID from list_room_invitations")],
+        reason: Annotated[str | None, Field(description="Optional reason sent to the inviter")] = None,
+    ) -> dict[str, Any]:
+        """Decline a room invitation (the inviter is notified for mediated invites)."""
+        xmpp = get_xmpp(ctx)
+        try:
+            return xmpp.decline_room_invitation(room_jid, reason=reason)
+        except XMPPError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool
+    async def list_room_members(
+        ctx: Context,
+        room_jid: Annotated[str, Field(description="Room JID")],
+    ) -> dict[str, Any]:
+        """List a room's owners, admins and members (affiliations, not just who is online)."""
+        xmpp = get_xmpp(ctx)
+        try:
+            return {"room": room_jid, **(await xmpp.list_room_members(room_jid))}
+        except XMPPError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool
+    async def destroy_room(
+        ctx: Context,
+        room_jid: Annotated[str, Field(description="Room JID (we must be owner)")],
+        reason: Annotated[str | None, Field(description="Optional reason shown to occupants")] = None,
+    ) -> dict[str, Any]:
+        """Permanently destroy a room we own."""
+        xmpp = get_xmpp(ctx)
+        try:
+            await xmpp.destroy_room(room_jid, reason=reason)
+        except XMPPError as exc:
+            raise ToolError(str(exc)) from exc
+        return {"destroyed": True, "room": room_jid}

@@ -18,7 +18,7 @@ from .config import Settings, load_settings
 from .openfire_admin import OpenfireAdmin
 from .tools import (
     CTX_OPENFIRE, CTX_SETTINGS, CTX_XMPP,
-    admin, disco, mam, messaging, muc, presence, pubsub,
+    admin, disco, mam, messaging, muc, omemo, presence, pubsub,
 )
 from .xmpp_client import XMPPClient
 
@@ -55,9 +55,16 @@ def create_server() -> FastMCP:
         "xmpp-mcp",
         instructions=(
             "Operate over XMPP: send/receive direct and MUC messages, manage "
-            "presence and rosters, discover server features, and apply XEP-0258 "
-            "security labels (Isode M-Link). When OPENFIRE_* is configured, the "
-            "of_* tools administer an Openfire server over its REST API."
+            "presence, rosters and contact requests, create private group chats "
+            "and handle room invitations, discover server features, and apply "
+            "XEP-0258 security labels (Isode M-Link). With XMPP_OMEMO_ENABLED, "
+            "messages are OMEMO (XEP-0384) end-to-end encrypted by default — the "
+            "server only relays ciphertext; inbound messages report `encrypted` "
+            "and the sender's device fingerprint/trust. Incoming messages are "
+            "buffered: poll get_recent_messages / search_messages, and "
+            "list_contact_requests / list_room_invitations for pending requests. "
+            "When OPENFIRE_* is configured, the of_* tools administer an "
+            "Openfire server over its REST API."
         ),
         lifespan=_lifespan,
     )
@@ -68,6 +75,7 @@ def create_server() -> FastMCP:
     disco.register(mcp)
     pubsub.register(mcp)
     mam.register(mcp)
+    omemo.register(mcp)
     admin.register(mcp)
 
     return mcp

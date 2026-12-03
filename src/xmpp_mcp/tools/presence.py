@@ -54,7 +54,10 @@ def register(mcp: FastMCP) -> None:
             str | None, Field(description="Optional display name for the contact")
         ] = None,
     ) -> dict[str, Any]:
-        """Add a contact to the roster and send a presence subscription request."""
+        """Add a contact to the roster and send them a contact (subscription) request.
+
+        If they already asked us, this also accepts their request.
+        """
         xmpp = get_xmpp(ctx)
         try:
             await xmpp.add_contact(jid, name=name)
@@ -74,6 +77,41 @@ def register(mcp: FastMCP) -> None:
         except XMPPError as exc:
             raise ToolError(str(exc)) from exc
         return {"removed": True, "jid": jid}
+
+    @mcp.tool
+    def list_contact_requests(ctx: Context) -> dict[str, Any]:
+        """List pending inbound contact (presence-subscription) requests.
+
+        Only populated when XMPP_AUTO_AUTHORIZE=false; otherwise requests are
+        accepted automatically.
+        """
+        requests = get_xmpp(ctx).list_contact_requests()
+        return {"count": len(requests), "requests": requests}
+
+    @mcp.tool
+    def accept_contact_request(
+        ctx: Context,
+        jid: Annotated[str, Field(description="Bare JID of the requester")],
+        subscribe_back: Annotated[
+            bool, Field(description="Also ask to see their presence (mutual contact)")
+        ] = True,
+    ) -> dict[str, Any]:
+        """Accept a contact request, letting the requester see our presence."""
+        try:
+            return get_xmpp(ctx).accept_contact_request(jid, subscribe_back=subscribe_back)
+        except XMPPError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool
+    def decline_contact_request(
+        ctx: Context,
+        jid: Annotated[str, Field(description="Bare JID of the requester")],
+    ) -> dict[str, Any]:
+        """Decline a contact request."""
+        try:
+            return get_xmpp(ctx).decline_contact_request(jid)
+        except XMPPError as exc:
+            raise ToolError(str(exc)) from exc
 
     @mcp.resource("xmpp://roster")
     def roster_resource(ctx: Context) -> dict[str, Any]:
