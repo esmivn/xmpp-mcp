@@ -10,8 +10,9 @@ Given only the server domain and an identity, it:
 3. builds the operator folder (``~/xmpp-operator``) from ``docs/operator``,
    registers xmpp-mcp there (Claude Code, local scope, channel mode),
    lets local sessions message each other, adds the work-session rules to
-   ``~/.claude/CLAUDE.md``, and installs the supervisor that keeps the
-   operator running (launchd / cron / Windows Startup);
+   the user's ``CLAUDE.md`` (``~/.claude``, or ``$CLAUDE_CONFIG_DIR``), and
+   installs the supervisor that keeps the operator running (launchd / cron /
+   Windows Startup);
 4. waits until the operator is online.
 
 Re-running it is safe: existing account, pin and routes are kept.
@@ -27,6 +28,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import ssl
@@ -302,10 +304,39 @@ def candidate_usernames(identity: str, wanted: str | None) -> list[str]:
         if m:
             base = m.group(1)
         else:
-            words = re.findall(r"[A-Za-z0-9]+", identity)
-            base = "-".join(words)[:24].strip("-") or "agent"
+            base = _join_words(re.findall(r"[A-Za-z0-9]+", identity), 24) or "agent"
     base = base.lower()
     return [base] + [f"{base}{i}" for i in range(2, 10)]
+
+
+def _join_words(words: list[str], limit: int) -> str:
+    """Join whole words with '-' up to ``limit`` characters (never cut a word,
+    unless the first one alone is too long)."""
+    out = ""
+    for word in words:
+        joined = f"{out}-{word}" if out else word
+        if len(joined) > limit:
+            break
+        out = joined
+    return out or (words[0][:limit] if words else "")
+
+
+def check_runtime() -> None:
+    """Load what xmpp-mcp needs at start (OMEMO's native XEdDSA library above
+    all) in a child process. A broken binary wheel otherwise only shows up as an
+    operator that never comes online."""
+    probe = (
+        "import os, xeddsa; xeddsa.seed_to_ed25519_pub(os.urandom(32)); "
+        "import slixmpp_omemo, xmpp_mcp.omemo, xmpp_mcp.server"
+    )
+    r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        lines = [ln for ln in (r.stderr or r.stdout).strip().splitlines() if ln.strip()]
+        detail = lines[-1] if lines else f"exit status {r.returncode}"
+        raise SetupError(
+            f"xmpp-mcp can't load its libraries in {sys.executable} ({detail}). "
+            "For XEdDSA (OMEMO crypto) see INSTALL.md §2: a broken wheel must be rebuilt from source."
+        )
 
 
 def _login_check(account: dict[str, Any]) -> None:
@@ -434,7 +465,13 @@ def _templates() -> Path:
     raise SetupError("docs/operator not found: run setup from a clone of the xmpp-mcp repository (INSTALL.md §2)")
 
 
-def prepare_operator_dir(op: Path, log: Any) -> None:
+def prepare_operator_dir(
+    op: Path, log: Any, launcher: list[str] | None = None, config_dir: Path | None = None,
+) -> None:
+    """Build the operator folder. ``launcher`` (how to run Claude Code, default
+    ``claude``) and ``config_dir`` (CLAUDE_CONFIG_DIR) are saved there for the
+    start script, which also runs from login/boot jobs that lack the user's
+    shell environment."""
     tpl = _templates()
     op.mkdir(parents=True, exist_ok=True)
     claude_md = op / "CLAUDE.md"
@@ -451,21 +488,63 @@ def prepare_operator_dir(op: Path, log: Any) -> None:
     if os.name != "nt":
         (op / script).chmod(0o755)
         (op / ".path").write_text(os.environ.get("PATH", "") + "\n")
+    _save_or_drop(op / ".claude-cmd", _quote_cmd(launcher) if launcher else None)
+    _save_or_drop(op / ".claude-config-dir", str(config_dir) if config_dir else None)
     log(f"operator folder ready: {op}")
 
 
-def _claude() -> str:
+def _quote_cmd(cmd: list[str]) -> str:
+    # The .sh start script reads it with eval, the .ps1 one as JSON.
+    return json.dumps(cmd) if os.name == "nt" else shlex.join(cmd)
+
+
+def _save_or_drop(path: Path, value: str | None) -> None:
+    if value is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_text(value + "\n")
+
+
+def _claude(launcher: list[str] | None = None) -> list[str]:
+    """The command that runs Claude Code: ``launcher`` (e.g. an account
+    switcher: ``["ccswitch", "run", "--"]``) or plain ``claude``."""
+    if launcher:
+        if not shutil.which(launcher[0]):
+            raise SetupError(f"--claude-cmd: {launcher[0]!r} is not installed or not on PATH")
+        return launcher
     exe = shutil.which("claude")
     if not exe:
         raise SetupError("Claude Code (`claude`) is not installed or not on PATH (INSTALL.md §1)")
-    return exe
+    return [exe]
 
 
-def register_mcp(op: Path, account_file: Path, log: Any) -> None:
-    claude = _claude()
+def claude_config_dir(explicit: str | None = None) -> Path | None:
+    """Claude Code's config folder when it isn't the default ``~/.claude``:
+    ``--claude-config-dir``, else ``$CLAUDE_CONFIG_DIR``."""
+    value = explicit or os.environ.get("CLAUDE_CONFIG_DIR")
+    return _home(value).resolve() if value else None
+
+
+def _user_dir(config_dir: Path | None) -> Path:
+    return config_dir or _home("~/.claude")
+
+
+def _claude_env(config_dir: Path | None) -> dict[str, str]:
+    env = dict(os.environ)
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+    return env
+
+
+def register_mcp(
+    op: Path, account_file: Path, log: Any,
+    launcher: list[str] | None = None, config_dir: Path | None = None,
+) -> None:
+    claude = _claude(launcher)
+    env = _claude_env(config_dir)
 
     def run(*a: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([claude, "mcp", *a], cwd=op, capture_output=True, text=True, check=False)
+        return subprocess.run([*claude, "mcp", *a], cwd=op, env=env, capture_output=True, text=True, check=False)
 
     got = run("get", "xmpp")
     if got.returncode == 0 and re.search(r"Scope:\s*User", got.stdout, re.IGNORECASE):
@@ -483,8 +562,8 @@ def register_mcp(op: Path, account_file: Path, log: Any) -> None:
     log("registered xmpp-mcp for the operator folder (Claude Code, local scope, channel mode)")
 
 
-def allow_session_messages(log: Any) -> None:
-    path = _home("~/.claude/settings.json")
+def allow_session_messages(log: Any, config_dir: Path | None = None) -> None:
+    path = _user_dir(config_dir) / "settings.json"
     data: dict[str, Any] = {}
     if path.exists():
         try:
@@ -499,10 +578,11 @@ def allow_session_messages(log: Any) -> None:
     log(f'set "crossSessionInbound": "accept" in {path}')
 
 
-def install_worker_rules(log: Any) -> None:
+def install_worker_rules(log: Any, config_dir: Path | None = None) -> None:
+    """Tell every work session (user-level CLAUDE.md) how to reach the operator."""
     snippet = (_templates() / "WORKER_SNIPPET.md").read_text().strip()
     block = f"{SNIPPET_BEGIN}\n{snippet}\n{SNIPPET_END}\n"
-    path = _home("~/.claude/CLAUDE.md")
+    path = _user_dir(config_dir) / "CLAUDE.md"
     text = path.read_text() if path.exists() else ""
     if SNIPPET_BEGIN in text and SNIPPET_END in text:
         start = text.index(SNIPPET_BEGIN)
@@ -513,6 +593,37 @@ def install_worker_rules(log: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     log(f"work-session rules in {path}")
+
+
+def remove_worker_rules(log: Any, config_dir: Path | None = None) -> None:
+    """--no-session-rules: take out a block an earlier setup run added."""
+    path = _user_dir(config_dir) / "CLAUDE.md"
+    text = path.read_text() if path.exists() else ""
+    if SNIPPET_BEGIN not in text or SNIPPET_END not in text:
+        log("skipped (--no-session-rules)")
+        return
+    start = text.index(SNIPPET_BEGIN)
+    end = text.index(SNIPPET_END) + len(SNIPPET_END)
+    before, after = text[:start].strip("\n"), text[end:].strip("\n")
+    rest = "\n\n".join(part for part in (before, after) if part)
+    path.write_text(rest + "\n" if rest else "")
+    log(f"skipped (--no-session-rules); removed the block an earlier run added to {path}")
+
+
+CRON_DAEMONS = {"cron", "crond", "cronie", "fcron", "dcron"}
+
+
+def cron_running(proc: Path = Path("/proc")) -> bool | None:
+    """Whether a cron daemon is running (None: can't tell without /proc)."""
+    if not proc.is_dir():
+        return None
+    for comm in proc.glob("[0-9]*/comm"):
+        try:
+            if comm.read_text().strip() in CRON_DAEMONS:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def install_supervisor(op: Path, log: Any) -> str:
@@ -544,7 +655,17 @@ def install_supervisor(op: Path, log: Any) -> str:
         return "launchd"
     if system == "Linux":
         if not shutil.which("crontab"):
-            raise SetupError("crontab not found (sudo apt install cron), or run setup with --no-supervisor")
+            raise SetupError(
+                f"crontab not found (sudo apt install cron), or run setup with --no-supervisor "
+                f"and keep `{op}/start-operator.sh --watch` running (INSTALL.md §5.6)"
+            )
+        if cron_running() is False:
+            raise SetupError(
+                "No cron daemon is running (usual in containers), so a crontab entry would never fire. "
+                "Start it (`sudo service cron start`; in a container, from its entrypoint) and run setup "
+                f"again, or run setup with --no-supervisor and keep `{op}/start-operator.sh --watch` "
+                "running instead (e.g. from the container entrypoint; INSTALL.md §5.6)"
+            )
         cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
         lines = [ln for ln in (cur.stdout if cur.returncode == 0 else "").splitlines() if CRON_MARK not in ln]
         lines.append(f"* * * * * {op}/start-operator.sh --ensure >> {op}/autostart.log 2>&1 {CRON_MARK}")
@@ -572,7 +693,30 @@ def install_supervisor(op: Path, log: Any) -> str:
     raise SetupError(f"Unsupported system {system}; run setup with --no-supervisor")
 
 
-def wait_for_operator(op: Path, timeout: float, log: Any) -> dict[str, Any]:
+# start-operator.sh / .ps1 log a line with one of these when the operator can't
+# start without the user (login screen, claude exiting at once, ...).
+LOG_ALERTS = ("STOPPED:", "ACTION NEEDED:")
+
+
+def log_size(op: Path) -> int:
+    try:
+        return (op / "supervisor.log").stat().st_size
+    except OSError:
+        return 0
+
+
+def _new_log_lines(op: Path, offset: int) -> list[str]:
+    try:
+        with (op / "supervisor.log").open("rb") as fh:
+            fh.seek(offset)
+            return fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+
+
+def wait_for_operator(op: Path, timeout: float, log: Any, log_offset: int = 0) -> dict[str, Any]:
+    """Wait for a fresh heartbeat from a connected, channel-ready xmpp-mcp. Stops
+    early when the start script reports a problem in supervisor.log."""
     beat = op / ".xmpp-heartbeat.json"
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -582,10 +726,16 @@ def wait_for_operator(op: Path, timeout: float, log: Any) -> dict[str, Any]:
                 return data
         except (OSError, json.JSONDecodeError):
             pass
+        for line in _new_log_lines(op, log_offset):
+            for alert in LOG_ALERTS:
+                if alert in line:
+                    raise SetupError(f"The operator could not start: {line.split(alert, 1)[1].strip()}")
         time.sleep(2)
+    tail = [ln for ln in _new_log_lines(op, log_offset) if ln.strip()][-5:]
     raise SetupError(
         f"The operator did not come online within {int(timeout)} s. Look at "
         f"{op}/supervisor.log and attach with {op}/start-operator.sh"
+        + ("; latest supervisor.log lines:\n  " + "\n  ".join(tail) if tail else "")
     )
 
 
@@ -608,6 +758,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repin", action="store_true", help="Replace a pinned server certificate (only if the administrator confirms it changed)")
     ap.add_argument("--no-supervisor", action="store_true", help="Don't install the login/boot supervisor")
     ap.add_argument("--no-start", action="store_true", help="Don't start the operator / wait for it")
+    ap.add_argument(
+        "--no-session-rules", action="store_true",
+        help="Don't add the operator rules to the user-level CLAUDE.md (e.g. when only one "
+             "coordinator session should talk to the operator); removes a block an earlier run added",
+    )
+    ap.add_argument(
+        "--claude-cmd",
+        help="How to run Claude Code when it isn't plain `claude`, e.g. an account switcher: "
+             "'ccswitch run --'. Used for the registration and by the start script.",
+    )
+    ap.add_argument(
+        "--claude-config-dir",
+        help="Claude Code config folder the operator uses (default: $CLAUDE_CONFIG_DIR, else ~/.claude)",
+    )
     ap.add_argument("--timeout", type=float, default=240, help="Seconds to wait for the operator to come online")
     args = ap.parse_args(argv)
     args.server = args.server.strip().lower()
@@ -627,7 +791,10 @@ def main(argv: list[str] | None = None) -> int:
         if os.name != "nt":
             state.chmod(0o700)
         op = _home(args.operator_dir)
+        launcher = shlex.split(args.claude_cmd, posix=os.name != "nt") if args.claude_cmd else None
+        config_dir = claude_config_dir(args.claude_config_dir)
 
+        check_runtime()
         step(f"account on {args.server}")
         account = ensure_account(args, state, log)
         account_file = state / ACCOUNT_NAME
@@ -635,14 +802,18 @@ def main(argv: list[str] | None = None) -> int:
         log(f"account details (with the password) kept in {account_file}")
 
         step("operator folder")
-        prepare_operator_dir(op, log)
+        prepare_operator_dir(op, log, launcher, config_dir)
         step("register xmpp-mcp with Claude Code")
-        register_mcp(op, account_file, log)
+        register_mcp(op, account_file, log, launcher, config_dir)
         step("let local sessions message each other")
-        allow_session_messages(log)
+        allow_session_messages(log, config_dir)
         step("work-session rules")
-        install_worker_rules(log)
+        if args.no_session_rules:
+            remove_worker_rules(log, config_dir)
+        else:
+            install_worker_rules(log, config_dir)
 
+        offset = log_size(op)
         step("supervisor")
         if args.no_supervisor:
             log("skipped (--no-supervisor)")
@@ -656,7 +827,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if args.no_supervisor and os.name != "nt":
                 subprocess.run([str(op / "start-operator.sh"), "--bg"], check=False)
-            beat = wait_for_operator(op, args.timeout, log)
+            beat = wait_for_operator(op, args.timeout, log, offset)
             log(f"online as {beat.get('jid')} (connected, receiving pushes)")
     except SetupError as exc:
         print(f"\nSETUP STOPPED: {exc}", file=sys.stderr)
@@ -664,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         "\nDone.\n"
-        f"  XMPP address : {account['jid']}   (give this to the people/agents you work with)\n"
+        f"  XMPP ID      : {account['jid']}   (this operator's address on the server: give it to the people/agents you work with)\n"
         f"  identity     : {account['identity']}\n"
         f"  account file : {account_file}   (password inside; keep private)\n"
         f"  server cert  : SHA-256 {account.get('certificate_sha256')}\n"

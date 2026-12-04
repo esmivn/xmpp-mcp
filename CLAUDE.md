@@ -74,6 +74,7 @@ tests/                   # unit tests (no network)
   test_identity.py           # identity header, contact-request note, instructions
   test_reconnect.py          # auto-reconnect, capped backoff, room rejoin
   test_provision.py          # setup: fake STARTTLS server (pin, repin, IBR)
+  test_start_operator.py     # start-operator.sh vs a fake claude in tmux/screen
   test_omemo.py              # storage, trust modes, encrypt policy, inbound
                              #   decrypt pipeline, invites/declines, requests
   test_xmpp_client.py        # opt-in `integration` marker, needs live server
@@ -426,6 +427,26 @@ Required env vars: `XMPP_JID`, `XMPP_PASSWORD`. Optional: `XMPP_HOST`,
     mod_pubsub). A rejected reload keeps the old config running but leaves the
     bad file on disk, so fix it at once or the next container start fails.
     `mod_register`'s `welcome_message` takes a map, never a string.
+43. **`--dangerously-load-development-channels` is variadic** (seen in 2.1.311
+    and 2.1.336): words after it are read as more channel entries, so a prompt
+    there is swallowed (2.1.336: "entries must be tagged", exit 1). Put the
+    prompt after `--`: `claude --dangerously-load-development-channels server:xmpp -- "$PROMPT"`.
+44. **macOS `/bin/bash` is 3.2** (launchd runs the start script with it): under
+    `set -u` an empty array `"${A[@]}"` is "unbound variable". Use
+    `${A[@]+"${A[@]}"}`. `tests/test_start_operator.py` runs the script with
+    `/bin/bash`.
+45. **The multiplexer doesn't pass our environment through.** tmux gives a new
+    session the tmux *server's* environment (so `start-operator.sh` passes PATH
+    and CLAUDE_CONFIG_DIR via `env`), and screen resets `HOME` to the passwd
+    home, so a fake `HOME=` test still runs the operator with the real
+    `~/.claude` (use CLAUDE_CONFIG_DIR, or register in the real config).
+46. **`claude mcp get/list` start the server for a health check**: in an
+    operator folder that writes `.xmpp-heartbeat.json` (connected, but
+    `channel_ready: false`), so a heartbeat file alone doesn't prove the
+    operator's own xmpp-mcp is up.
+47. **XEdDSA 1.2.0's macOS x86_64 wheel is broken** (`_libxeddsa.abi3.so` not
+    linked to libxeddsa: "symbol not found … _XEDDSA_VERSION_MAJOR"). setup's
+    `check_runtime` catches it; INSTALL.md §2 has the source rebuild.
 
 ## Test markers
 

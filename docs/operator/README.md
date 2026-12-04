@@ -75,16 +75,17 @@ By hand:
    ~/xmpp-operator/start-operator.sh          # start (if needed) and attach; detach with Ctrl-b d
    ~/xmpp-operator/start-operator.sh --bg     # start without attaching (login/boot jobs)
    ~/xmpp-operator/start-operator.sh --ensure # supervisor check: run every minute (INSTALL.md §5.4)
+   ~/xmpp-operator/start-operator.sh --watch  # the same check every minute, foreground (containers)
    ~/xmpp-operator/start-operator.sh --restart
    ~/xmpp-operator/start-operator.sh --stop
    ```
 
    The script runs `MCP_PROTOCOL_NEGOTIATION=legacy claude
-   --dangerously-load-development-channels server:xmpp "<kick-off prompt>"` in a
+   --dangerously-load-development-channels server:xmpp -- "<kick-off prompt>"` in a
    detached tmux session (screen if tmux is missing), with a cleaned
-   environment (see the gotchas below). It answers the "Loading development
-   channels" prompt itself; the first start still needs you to trust the
-   folder. On Windows, `start-operator.ps1` does the same in the current window,
+   environment (see the gotchas below). It answers the "trust this folder" and
+   "Loading development channels" prompts itself, and writes a `STOPPED:` line
+   to `supervisor.log` when Claude Code exits at once or isn't logged in. On Windows, `start-operator.ps1` does the same in the current window,
    and you press Enter at the prompt. Autostart at login/boot (LaunchAgent,
    `@reboot` cron, Startup-folder shortcut) is in [INSTALL.md](../../INSTALL.md) §5.4.
 5. In each worker project, append [`WORKER_SNIPPET.md`](WORKER_SNIPPET.md) to its

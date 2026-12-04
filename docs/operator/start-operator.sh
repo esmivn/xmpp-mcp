@@ -8,18 +8,26 @@
 #                                 start it if it isn't running, restart it if
 #                                 xmpp-mcp stopped writing its heartbeat (dead or
 #                                 wedged; Claude Code doesn't restart it)
+#   start-operator.sh --watch     run the --ensure check every minute, in the
+#                                 foreground, for machines without cron/launchd
+#                                 (containers: start it from the entrypoint)
 #   start-operator.sh --restart   restart now (runs detached, so it also works
 #                                 when typed into the operator as `! ...`)
 #   start-operator.sh --stop      stop it
 #
 # Lives in the operator folder (next to CLAUDE.md and routes.json). Uses tmux,
 # or screen when tmux isn't installed (detach with Ctrl-a d there). Activity is
-# logged to supervisor.log in this folder.
+# logged to supervisor.log in this folder; a line with "STOPPED:" or
+# "ACTION NEEDED:" means the operator can't start without you.
+#
+# Files setup may leave here: .path (PATH for login/boot jobs), .claude-cmd (how
+# to run Claude Code when it isn't plain `claude`, shell-quoted) and
+# .claude-config-dir (CLAUDE_CONFIG_DIR for the operator).
 set -u
 cd "$(dirname "$0")" || exit 1
 SELF="$PWD/$(basename "$0")"
 
-NAME=xmpp-operator
+NAME=${XMPP_OPERATOR_SESSION:-xmpp-operator}   # tmux/screen session name
 KICKOFF="Start operator duty per CLAUDE.md: call whoami, read routes.json, check ListAgents, report in one line, then wait for events."
 BEAT=.xmpp-heartbeat.json   # written every 20s by xmpp-mcp (XMPP_CHANNEL=true)
 STALE=90                    # no heartbeat for this long -> restart (beat: every 20s)
@@ -32,6 +40,17 @@ if [ -f .path ]; then
   PATH="$(cat .path)"
   export PATH
 fi
+CLAUDE_CMD=(claude)
+if [ -f .claude-cmd ]; then
+  eval "CLAUDE_CMD=($(cat .claude-cmd))"
+fi
+if [ -f .claude-config-dir ]; then
+  CLAUDE_CONFIG_DIR="$(cat .claude-config-dir)"
+  export CLAUDE_CONFIG_DIR
+fi
+# Printed in the session when claude ends; the session then lingers a little so
+# the reason stays readable (by this script, and when you attach).
+EXITED="[xmpp-operator] claude exited with status"
 
 if command -v tmux >/dev/null 2>&1; then
   MUX=tmux
@@ -92,6 +111,33 @@ yes_trust_selected() {
   screen_text | LC_ALL=C grep -Eq '^[[:space:]]*[^[:space:]]+[[:space:]]+(1\. )?Yes, I trust this folder'
 }
 
+screen_tail() {  # last non-empty lines of the screen, on one line
+  printf '%s\n' "$1" | LC_ALL=C grep -v '^[[:space:]]*$' | tail -n 8 | LC_ALL=C tr -s ' \n' ' '
+}
+
+# Confirm "Loading development channels". A key pressed before Claude Code
+# listens is lost, so check that the prompt went away and press again if not.
+confirm_channels() {
+  local n
+  for n in 1 2 3 4 5 6; do
+    press_enter
+    sleep 2
+    case "$(screen_text)" in
+      *"Loading development channels"*) log "development-channels prompt still open after Enter ($n)" ;;
+      *) return 0 ;;
+    esac
+  done
+  log "ACTION NEEDED: the development-channels prompt doesn't go away; attach ($SELF) and press Enter"
+  return 1
+}
+
+stopped() {  # can't start without the user: say why, don't retry for a while
+  log "STOPPED: $1"
+  touch .stopped
+  stop_session
+  return 1
+}
+
 stop_session() {
   if [ "$MUX" = tmux ]; then tmux kill-session -t "$NAME" 2>/dev/null; else screen -S "$NAME" -X quit 2>/dev/null; fi
   # The multiplexer hangs up on claude, which ends its xmpp-mcp child. Give it a
@@ -120,8 +166,18 @@ start_session() {
       UNSET+=(-u "$var")
     fi
   done
-  local CMD=(env "${UNSET[@]}" MCP_PROTOCOL_NEGOTIATION=legacy
-             claude --dangerously-load-development-channels server:xmpp "$KICKOFF")
+  # tmux gives a new session the tmux server's environment, not ours: pass PATH
+  # and CLAUDE_CONFIG_DIR explicitly.
+  local SET=(PATH="$PATH" MCP_PROTOCOL_NEGOTIATION=legacy EXITED="$EXITED")
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then SET+=(CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR"); fi
+  # `--` ends the channel list: Claude Code 2.1.33x reads every word after the
+  # option as another channel entry, the kickoff prompt included.
+  # ${UNSET[@]+...}: an empty array is an "unbound variable" to bash 3.2 (macOS
+  # /bin/bash, which launchd runs) under set -u.
+  local CMD=(env ${UNSET[@]+"${UNSET[@]}"} "${SET[@]}"
+             bash -c '"$@"; rc=$?; printf "\n%s %s\n" "$EXITED" "$rc"; sleep 20' xmpp-operator
+             "${CLAUDE_CMD[@]}" --dangerously-load-development-channels server:xmpp -- "$KICKOFF")
+  rm -f .stopped
   touch .started
   if [ "$MUX" = tmux ]; then
     tmux new-session -d -s "$NAME" -x 160 -y 50 -c "$PWD" "${CMD[@]}"
@@ -134,11 +190,22 @@ start_session() {
   #    setup created (CLAUDE.md, routes.json, this script);
   #  * "Loading development channels": every start. The channel is your own
   #    local xmpp-mcp server.
-  local _ trusted=0
+  # It stops (and says why in supervisor.log) when claude exits at once or shows
+  # its first-run / login screens: those need you.
+  local _ trusted=0 text
   for _ in $(seq 1 90); do
     sleep 1
-    case "$(screen_text)" in
-      *"Loading development channels"*) press_enter; return 0 ;;
+    if ! running; then
+      stopped "claude ended right after starting"; return 1
+    fi
+    text="$(screen_text)"
+    case "$text" in
+      *"$EXITED"*)
+        stopped "claude exited right after starting: $(screen_tail "$text")"; return 1 ;;
+      *"Select login method"*|*"Choose the text style"*)
+        stopped "Claude Code shows its first-run / login screen: the config the operator uses (${CLAUDE_CONFIG_DIR:-~/.claude}) isn't logged in. Run \`${CLAUDE_CMD[*]}\` once in a terminal as this user and log in, or rerun setup with --claude-cmd / --claude-config-dir for the launcher you normally use"
+        return 1 ;;
+      *"Loading development channels"*) confirm_channels; return 0 ;;
       *"trust this folder"*)
         # The menu may default to "No, exit": move to "Yes" before confirming.
         if [ "$trusted" = 0 ]; then
@@ -151,13 +218,13 @@ start_session() {
             press_enter; trusted=1
             log "first start: accepted 'trust this folder' for $PWD"
           else
-            log "first start: could not select 'Yes, I trust this folder'; attach ($SELF) and confirm it"
+            log "ACTION NEEDED: could not select 'Yes, I trust this folder'; attach ($SELF) and confirm it"
             return 0
           fi
         fi ;;
     esac
   done
-  log "start: no development-channels prompt seen within 90s"
+  log "ACTION NEEDED: no development-channels prompt within 90 s; attach ($SELF) to see why. Screen: $(screen_tail "$(screen_text)")"
 }
 
 restart_session() {
@@ -168,13 +235,17 @@ restart_session() {
 }
 
 ensure() {
+  local now beat started restarted last age
+  now=$(date +%s)
   if ! running; then
+    # A start that needed the user (see STOPPED in the log): retry only now and then.
+    if [ -f .stopped ] && [ $(( now - $(mtime .stopped) )) -lt "$BACKOFF" ]; then
+      return
+    fi
     log "not running -> start"
     start_session
     return
   fi
-  local now beat started restarted last age
-  now=$(date +%s)
   beat=$(mtime "$BEAT")
   started=$(mtime .started)
   restarted=$(mtime .restarted)
@@ -202,8 +273,10 @@ with_lock() {  # one supervisor action at a time (cron/launchd + manual runs)
       return 0
     fi
   fi
-  "$@"
+  local rc=0
+  "$@" || rc=$?
   rmdir "$lock" 2>/dev/null
+  return "$rc"
 }
 
 case "${1:-}" in
@@ -215,6 +288,12 @@ case "${1:-}" in
   --ensure)
     with_lock ensure
     exit 0 ;;
+  --watch)
+    log "watch: checking every 60 s"
+    while true; do
+      with_lock ensure
+      sleep 60
+    done ;;
   --restart)
     # Run from inside the operator, killing the session would kill this script
     # too. Hand the work to a detached copy in its own process group.
@@ -228,8 +307,12 @@ case "${1:-}" in
 esac
 
 if ! running; then
-  with_lock start_session
-  log "started (${1:-attach})"
+  if with_lock start_session; then
+    log "started (${1:-attach})"
+  else
+    echo "operator did not start; see $PWD/$LOG" >&2
+    exit 1
+  fi
 fi
 
 if [ "${1:-}" != "--bg" ] && [ -t 1 ]; then

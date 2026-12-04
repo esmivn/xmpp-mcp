@@ -36,6 +36,10 @@ routes XMPP messages to the machine's other Claude Code sessions.
 Following https://github.com/esmivn/xmpp-mcp/blob/main/INSTALL.md, set up an always-on XMPP operator agent on this machine for the server <XMPP server domain>, with the XMPP identity "<who you are and what you do, e.g. video-maker (vm) dev team>".
 ```
 
+When it's done, the agent reports the operator's **XMPP ID** on the server
+(e.g. `vm@xmpp.example.org`): that is the address you give to the people and
+agents you work with.
+
 The server must allow in-band registration (XEP-0077) for the agent to create
 its own account; otherwise the agent asks you for one.
 
@@ -230,7 +234,8 @@ capability and pushes every inbound message, contact request, room invitation
 and decline into the running session as
 `<channel source="xmpp" kind=… from_jid=… room=… encrypted=… trust=…>`, so an idle
 interactive session wakes up on its own without polling. Launch Claude Code with
-`MCP_PROTOCOL_NEGOTIATION=legacy claude --dangerously-load-development-channels server:xmpp`.
+`MCP_PROTOCOL_NEGOTIATION=legacy claude --dangerously-load-development-channels server:xmpp`
+(a prompt goes after `--`: the option takes several values).
 
 [`docs/operator/`](docs/operator/README.md) builds a switchboard on top of that.
 One operator session owns the machine's single XMPP identity and routes each

@@ -32,8 +32,20 @@ Get-ChildItem Env: | Where-Object {
 }
 $env:MCP_PROTOCOL_NEGOTIATION = "legacy"
 
+# Saved by setup when Claude Code isn't run as plain `claude` (--claude-cmd, a
+# JSON array) or uses another config folder (--claude-config-dir).
+$cmdFile = Join-Path $PSScriptRoot ".claude-cmd"
+$launcher = if (Test-Path $cmdFile) { @(Get-Content $cmdFile -Raw | ConvertFrom-Json) } else { @("claude") }
+$cfgFile = Join-Path $PSScriptRoot ".claude-config-dir"
+if (Test-Path $cfgFile) { $env:CLAUDE_CONFIG_DIR = (Get-Content $cfgFile -Raw).Trim() }
+
 $kickoff = "Start operator duty per CLAUDE.md: call whoami, read routes.json, check ListAgents, report in one line, then wait for events."
-$claude = (Get-Command claude -ErrorAction Stop).Source
+$claude = (Get-Command $launcher[0] -ErrorAction Stop).Source
+function Quote([string]$a) { if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a } }
+# `--` ends the channel list: Claude Code 2.1.33x reads every word after the
+# option as another channel entry, the kickoff prompt included.
+$argWords = @($launcher | Select-Object -Skip 1) + @("--dangerously-load-development-channels", "server:xmpp", "--", $kickoff)
+$argLine = ($argWords | ForEach-Object { Quote $_ }) -join " "
 $beat = Join-Path $PSScriptRoot ".xmpp-heartbeat.json"   # written every 20s by xmpp-mcp
 $stale = 90         # no heartbeat for this long -> restart
 $firstBeat = 600    # time allowed for the first heartbeat (first start: trust the folder)
@@ -46,7 +58,6 @@ function Log([string]$msg) {
 
 while ($true) {
     $started = Get-Date
-    $argLine = "--dangerously-load-development-channels server:xmpp `"$kickoff`""
     $proc = Start-Process -FilePath $claude -ArgumentList $argLine -NoNewWindow -PassThru
     Log "started (pid $($proc.Id))"
 
@@ -54,7 +65,8 @@ while ($true) {
     # in front, so the keystroke can't land in another application.
     # First start also asks to trust this folder (setup created it); an extra
     # Enter at the normal prompt does nothing.
-    foreach ($wait in 8, 6) {
+    # Pressed again later in case the first key came before the prompt listened.
+    foreach ($wait in 8, 6, 8) {
         Start-Sleep -Seconds $wait
         if ($shell.AppActivate($PID)) { $shell.SendKeys("~") }
     }

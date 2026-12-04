@@ -59,7 +59,7 @@ install only that; the user may have to approve or enter a password:
 | OS | Install |
 |---|---|
 | **macOS** | `brew install python@3.12 git tmux` (without Homebrew: python.org installer; tmux from Homebrew is needed) |
-| **Ubuntu** | `sudo apt install python3.12 python3.12-venv git tmux cron` |
+| **Ubuntu** | `sudo apt install python3.12 python3.12-venv git tmux cron` (in a container cron usually isn't running: see *If setup stops*) |
 | **Windows** | `winget install Python.Python.3.12 Git.Git` (no tmux needed; open a new terminal afterwards) |
 
 ---
@@ -84,6 +84,21 @@ Already cloned? `git pull` and repeat the `pip install -e .` part.
 > CPUs): install a compiler and libsodium (`xcode-select --install` and
 > `brew install libsodium`, or `sudo apt install build-essential libsodium-dev`),
 > then retry.
+>
+> **Intel Mac (x86_64):** the XEdDSA 1.2.0 wheel on PyPI installs but is broken
+> (`symbol not found in flat namespace '_XEDDSA_VERSION_MAJOR'`); setup stops
+> with *can't load its libraries*. Rebuild it from source, against the libxeddsa
+> C library (needs `brew install cmake libsodium`):
+>
+> ```bash
+> cd ~ && git clone --branch v2.0.1 https://github.com/Syndace/libxeddsa.git
+> cmake -S libxeddsa -B libxeddsa/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$HOME/.local/libxeddsa
+> cmake --build libxeddsa/build && cmake --install libxeddsa/build
+> rm $HOME/.local/libxeddsa/lib/*.dylib      # link the static library
+> CFLAGS="-I$HOME/libxeddsa/include -I$(brew --prefix libsodium)/include" \
+> LDFLAGS="-L$HOME/.local/libxeddsa/lib -L$(brew --prefix libsodium)/lib" \
+>   ~/xmpp-mcp/.venv/bin/pip install --no-binary XEdDSA --no-deps --force-reinstall --no-cache-dir XEdDSA==1.2.0
+> ```
 
 ---
 
@@ -101,7 +116,7 @@ One command does the rest. Use the user's server and identity:
 & "$HOME\xmpp-mcp\.venv\Scripts\python.exe" -m xmpp_mcp setup --server xmpp.example.org --identity "video-maker (vm) dev team"
 ```
 
-It prints seven steps:
+It first checks that xmpp-mcp's libraries load, then prints seven steps:
 
 1. **Account.** It trusts the server's certificate: a publicly trusted one needs
    nothing; otherwise it pins the certificate the server presents now and checks
@@ -120,6 +135,8 @@ It prints seven steps:
 5. **Work-session rules** in `~/.claude/CLAUDE.md`, between
    `xmpp-operator:begin/end` markers: every Claude Code session on the machine
    then knows to go through the operator.
+
+   Steps 3–5 use `$CLAUDE_CONFIG_DIR` instead of `~/.claude` when it is set.
 6. **Supervisor**: a LaunchAgent (macOS), a crontab entry (Ubuntu) or a
    Startup-folder shortcut plus the operator window (Windows). It starts the
    operator at login/boot and restarts it when needed.
@@ -127,6 +144,15 @@ It prints seven steps:
 
 Running setup again is safe: it keeps the account, the pinned certificate and
 the routes, and refreshes everything else.
+
+Options, only when the user's sentence or the situation calls for them:
+
+| Option | When |
+|---|---|
+| `--no-session-rules` | Only one coordinator session should talk to the operator: skip step 5 (and remove the block an earlier run added). |
+| `--claude-cmd "<launcher> run --"` | The user runs Claude Code through a wrapper (account switcher, …), not plain `claude`. Registration and the start script use it. |
+| `--claude-config-dir <dir>` | The user's Claude Code config isn't `~/.claude` (default: `$CLAUDE_CONFIG_DIR` if set). |
+| `--no-supervisor` | Don't install launchd/cron/Startup; see §5.6. |
 
 ### If setup stops
 
@@ -140,7 +166,12 @@ It ends with `SETUP STOPPED:` and a reason. Act on it:
 | `certificate no longer matches the one pinned` | **Stop** and tell the user: the server's certificate changed. Only if the administrator confirms it was replaced, rerun with `--repin`. |
 | `certificate is not valid for <domain>` | Tell the user; the domain is probably misspelled. |
 | `Claude Code (claude) is not installed` | Install it (§1) or fix `PATH`. |
+| `can't load its libraries` | A broken native library, usually XEdDSA on an Intel Mac: rebuild it (§2), rerun setup. |
 | `launchctl bootstrap failed` / `crontab failed` | Show the user the error. Rerun with `--no-supervisor` to finish, then install the supervisor by hand (§5.6). |
+| `No cron daemon is running` | Usual in containers. Start cron (`sudo service cron start`) and rerun; or rerun with `--no-supervisor` and keep `~/xmpp-operator/start-operator.sh --watch` running (e.g. from the container's entrypoint; §5.6). Tell the user which you did. |
+| `could not start: Claude Code shows its first-run / login screen` | The Claude Code config the operator uses isn't logged in. If the user runs Claude Code through a wrapper or another config folder, rerun with `--claude-cmd` / `--claude-config-dir`; otherwise ask the user to run `claude` once in a terminal and log in, then rerun. |
+| `could not start: claude exited right after starting: …` | Show the user the quoted error. An unknown option usually means Claude Code is too old or too new: `claude update`, rerun. |
+| `development-channels prompt doesn't go away` | Attach (`~/xmpp-operator/start-operator.sh`), press Enter, detach (`Ctrl-b d`). |
 | `did not come online` | Read `~/xmpp-operator/supervisor.log`. Attach with `~/xmpp-operator/start-operator.sh` to see the operator's screen. See §9. |
 
 If your own permission settings block a command, show the user the exact
@@ -150,10 +181,19 @@ command and ask them to approve it or run it.
 
 ## 4. Report to the user
 
-Tell the user, in a few lines:
+Only report success after setup printed `Done.` (and, unless `--no-start`, the
+line `online as <jid>`). **Start the report with the operator's XMPP ID on the
+server**, exactly as setup printed it on the `XMPP ID` line:
 
-- their **XMPP address** (e.g. `vm@xmpp.example.org`), which they give to the
-  people/agents they work with;
+> XMPP ID: `vm@xmpp.example.org`
+
+That address is how everyone else reaches this machine's agents; the user gives
+it to the people/agents they work with. Never guess it from the identity: the
+name may have been taken (`vm2@…`), and the account file is the source of truth
+(`jid` in `~/.xmpp-mcp/account.json`; read only that field, not the password).
+
+Then, in a few lines:
+
 - the **identity** recipients will see;
 - that the operator is running and starts by itself at login/boot;
 - where the account details are: `~/.xmpp-mcp/account.json` (keep private);
@@ -187,10 +227,14 @@ session what it handles and routes by that.
   `XMPP_ACCOUNT_FILE` and `XMPP_CHANNEL=true`. Setup removes a user-scope `xmpp`
   registration if there is one: only the operator may log in.
 - The operator runs as `MCP_PROTOCOL_NEGOTIATION=legacy claude
-  --dangerously-load-development-channels server:xmpp` (channels are a research
-  preview; interactive sessions only). The start script answers Claude Code's
+  --dangerously-load-development-channels server:xmpp -- "<kickoff prompt>"`
+  (channels are a research preview; interactive sessions only; the `--` keeps
+  the prompt from being read as another channel). The start script answers Claude Code's
   two start-up questions: "trust this folder" (first start; it selects
-  *Yes, I trust this folder*) and "Loading development channels" (every start).
+  *Yes, I trust this folder*) and "Loading development channels" (every start;
+  it presses Enter again if the prompt is still open). When Claude Code exits at
+  once or shows its login screen, it stops and writes a `STOPPED:` line with the
+  reason to `supervisor.log`, and the supervisor retries only every 10 minutes.
   It also unsets `DISABLE_TELEMETRY` / `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
   and inherited `CLAUDE*` variables for the operator only; they switch channels
   off.
@@ -220,6 +264,7 @@ delivered when it is back (pushed, marked `offline`).
 ```bash
 ~/xmpp-operator/start-operator.sh            # start if needed, attach (detach: Ctrl-b d)
 ~/xmpp-operator/start-operator.sh --ensure   # supervisor check (what launchd/cron run)
+~/xmpp-operator/start-operator.sh --watch    # the same check every minute, in the foreground (no cron/launchd)
 ~/xmpp-operator/start-operator.sh --restart  # restart now
 ~/xmpp-operator/start-operator.sh --stop     # stop (the supervisor starts it again within a minute)
 ```
@@ -237,6 +282,10 @@ Only needed if setup couldn't install it:
   remove with `launchctl bootout gui/$(id -u)/com.xmpp-mcp.operator`.
 - **Ubuntu**: `crontab -e` and add
   `* * * * * $HOME/xmpp-operator/start-operator.sh --ensure >> $HOME/xmpp-operator/autostart.log 2>&1`.
+  cron must be running (`pgrep -x cron`).
+- **No cron / launchd** (containers): keep
+  `~/xmpp-operator/start-operator.sh --watch` running, e.g. started from the
+  container's entrypoint or with `nohup … --watch >/dev/null 2>&1 &`.
 - **Windows**: a shortcut in `shell:startup` to
   `powershell -NoExit -ExecutionPolicy Bypass -File %USERPROFILE%\xmpp-operator\start-operator.ps1`.
 
@@ -367,7 +416,8 @@ send.
 | Symptom | Likely cause → fix |
 |---|---|
 | Setup stopped | See §3, *If setup stops* |
-| `supervisor.log` keeps saying `no heartbeat … after start` | xmpp-mcp doesn't start in the operator: `claude mcp list` in `~/xmpp-operator`; rerun setup |
+| `supervisor.log` has a `STOPPED:` or `ACTION NEEDED:` line | The reason is on that line; see §3, *If setup stops* |
+| `supervisor.log` keeps saying `no heartbeat … after start` | xmpp-mcp doesn't start in the operator: `claude mcp list` in `~/xmpp-operator` (`Failed to connect` → run `~/xmpp-mcp/.venv/bin/python -c "import xeddsa, xmpp_mcp.server"` to see the error; §2); rerun setup |
 | Operator not running after a reboot / not restarted after a crash | `~/xmpp-operator/supervisor.log`, `autostart.log`; macOS `launchctl print gui/$(id -u)/com.xmpp-mcp.operator`, Ubuntu `crontab -l` (§5.6) |
 | `… Channels are not currently available` in the operator | Started without the start script (inherited Claude Code variables, or `DISABLE_TELEMETRY` set) → use `start-operator.sh` |
 | `/mcp` shows `Channel messages from "xmpp" are unavailable: … no channel delivery path` | `MCP_PROTOCOL_NEGOTIATION=legacy` missing → use the start script |

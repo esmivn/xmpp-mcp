@@ -288,3 +288,96 @@ def test_operator_folder_keeps_routes(tmp_path: Path) -> None:
     assert json.loads((op / "routes.json").read_text())["topics"] == {"x": "y"}
     assert (op / "CLAUDE.md").exists() and (op / ".path").exists()
     assert (op / "start-operator.sh").stat().st_mode & 0o111
+
+
+def test_long_identity_is_cut_at_a_word_boundary() -> None:
+    assert provision.candidate_usernames("video-maker project owner", None)[0] == "video-maker-project"
+    assert provision.candidate_usernames("Supercalifragilisticexpialidocious", None)[0] == "supercalifragilisticexpi"
+
+
+def test_runtime_check_names_the_broken_library(monkeypatch: Any) -> None:
+    def fake_run(*a: Any, **kw: Any) -> Any:
+        return provision.subprocess.CompletedProcess(a, 1, "", (
+            "Traceback (most recent call last):\n"
+            "ImportError: dlopen(_libxeddsa.abi3.so): symbol not found in flat namespace '_XEDDSA_VERSION_MAJOR'\n"
+        ))
+    monkeypatch.setattr(provision.subprocess, "run", fake_run)
+    with pytest.raises(provision.SetupError, match=r"_XEDDSA_VERSION_MAJOR.*INSTALL\.md §2"):
+        provision.check_runtime()
+
+
+def test_runtime_check_passes_here() -> None:
+    provision.check_runtime()
+
+
+def test_claude_config_dir_is_honoured(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "cfg"))
+    cfg = provision.claude_config_dir()
+    assert cfg == (tmp_path / "cfg").resolve()
+    assert provision.claude_config_dir(str(tmp_path / "other")) == (tmp_path / "other").resolve()
+    provision.allow_session_messages(lambda m: None, cfg)
+    provision.install_worker_rules(lambda m: None, cfg)
+    assert json.loads((cfg / "settings.json").read_text())["crossSessionInbound"] == "accept"
+    assert provision.SNIPPET_BEGIN in (cfg / "CLAUDE.md").read_text()
+    assert not (tmp_path / "home" / ".claude").exists()
+
+
+def test_no_session_rules_removes_an_earlier_block(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    md = tmp_path / ".claude" / "CLAUDE.md"
+    md.parent.mkdir()
+    md.write_text("# mine\n")
+    provision.install_worker_rules(lambda m: None)
+    md.write_text(md.read_text() + "\n# after\n")
+    provision.remove_worker_rules(lambda m: None)
+    assert md.read_text() == "# mine\n\n# after\n"
+    provision.remove_worker_rules(lambda m: None)  # nothing to remove: fine
+    assert md.read_text() == "# mine\n\n# after\n"
+
+
+def test_cron_daemon_detection(tmp_path: Path) -> None:
+    for pid, comm in ((1, "bash"), (7, "sleep")):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "comm").write_text(comm + "\n")
+    assert provision.cron_running(tmp_path) is False
+    (tmp_path / "42").mkdir()
+    (tmp_path / "42" / "comm").write_text("cron\n")
+    assert provision.cron_running(tmp_path) is True
+    assert provision.cron_running(tmp_path / "missing") is None
+
+
+def test_wait_for_operator_reports_a_stopped_start(tmp_path: Path) -> None:
+    log = tmp_path / "supervisor.log"
+    log.write_text("2026-01-01 00:00:00 STOPPED: an old problem\n")
+    offset = provision.log_size(tmp_path)
+    log.write_text(log.read_text() + "2026-01-01 00:01:00 STOPPED: Claude Code shows its first-run / login screen\n")
+    with pytest.raises(provision.SetupError, match="could not start: Claude Code shows its first-run") as err:
+        provision.wait_for_operator(tmp_path, 10, lambda m: None, offset)
+    assert "old problem" not in str(err.value)
+
+
+def test_launcher_and_config_dir_reach_registration_and_start_script(tmp_path: Path, monkeypatch: Any) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    record = tmp_path / "calls.txt"
+    launcher = bin_dir / "ccswitch"
+    launcher.write_text(
+        "#!/bin/sh\n"
+        f'echo "$CLAUDE_CONFIG_DIR $*" >> {record}\n'
+        '[ "$4" = get ] && exit 1\n'
+        "exit 0\n"
+    )
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{provision.os.environ['PATH']}")
+    op, cfg = tmp_path / "op", tmp_path / "cfg"
+    cmd = ["ccswitch", "run", "--"]
+    provision.prepare_operator_dir(op, lambda m: None, cmd, cfg)
+    assert (op / ".claude-cmd").read_text().strip() == "ccswitch run --"
+    assert (op / ".claude-config-dir").read_text().strip() == str(cfg)
+    provision.register_mcp(op, tmp_path / "account.json", lambda m: None, cmd, cfg)
+    calls = record.read_text().splitlines()
+    assert calls[0] == f"{cfg} run -- mcp get xmpp"
+    assert any(c.startswith(f"{cfg} run -- mcp add xmpp -s local -e XMPP_ACCOUNT_FILE=") for c in calls)
+    provision.prepare_operator_dir(op, lambda m: None)  # rerun without: back to plain claude
+    assert not (op / ".claude-cmd").exists() and not (op / ".claude-config-dir").exists()
