@@ -39,6 +39,10 @@ src/xmpp_mcp/
                          #   stdio write stream; XMPPClient.add_listener feed)
   heartbeat.py           # channel mode: .xmpp-heartbeat.json every 20s for the
                          #   operator supervisor (start-operator.sh --ensure)
+  provision.py           # `python -m xmpp_mcp setup`: TOFU cert pin, XEP-0077
+                         #   self-registration, ~/.xmpp-mcp/account.json
+                         #   (XMPP_ACCOUNT_FILE), operator folder, claude mcp
+                         #   add, ~/.claude settings/CLAUDE.md, supervisor
   tools/
     __init__.py          # CTX_* keys, get_xmpp / get_settings / get_openfire
     messaging.py         # send_message, get_recent_messages, search_messages
@@ -69,6 +73,7 @@ tests/                   # unit tests (no network)
   test_channel.py            # channel event mapping, queue/ready, capability
   test_identity.py           # identity header, contact-request note, instructions
   test_reconnect.py          # auto-reconnect, capped backoff, room rejoin
+  test_provision.py          # setup: fake STARTTLS server (pin, repin, IBR)
   test_omemo.py              # storage, trust modes, encrypt policy, inbound
                              #   decrypt pipeline, invites/declines, requests
   test_xmpp_client.py        # opt-in `integration` marker, needs live server
@@ -405,6 +410,22 @@ Required env vars: `XMPP_JID`, `XMPP_PASSWORD`. Optional: `XMPP_HOST`,
     every minute by launchd/cron, restarts the session after 90 s of silence.
     In-process, `_health_loop` pings the server every 60 s and `abort()`s a
     half-open socket so the normal reconnect path takes over.
+40. **Claude Code's "trust this folder" menu can default to "No, exit"** (seen
+    for a new folder); a blind Enter quits. `start-operator.sh` presses Down
+    until the highlighted line is "Yes, I trust this folder", then Enter.
+41. **A pinned server certificate isn't self-signed** (the lab sends only its
+    leaf), so OpenSSL rejects it as a trust anchor unless
+    `VERIFY_X509_PARTIAL_CHAIN` is set; `XMPPClient` sets it whenever
+    `XMPP_CA_FILE` is given (a CA file keeps working; hostname/expiry still
+    checked). Python 3.13+ can see the chain and setup pins a sent root instead.
+42. **Self-registration in the lab ejabberd** is `mod_register` with
+    `ip_access: register_from` (private networks only), `password_strength: 64`
+    and `registration_timeout: 60`. Docker's userland proxy makes every client
+    look like one bridge IP, so the timeout is effectively global. Apply config
+    changes with `ejabberdctl reload_config` (no restart; it does restart
+    mod_pubsub). A rejected reload keeps the old config running but leaves the
+    bad file on disk, so fix it at once or the next container start fails.
+    `mod_register`'s `welcome_message` takes a map, never a string.
 
 ## Test markers
 

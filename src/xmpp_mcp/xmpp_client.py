@@ -175,6 +175,10 @@ class XMPPClient:
         if settings.xmpp_ca_file:
             # Pin a private CA (e.g. the lab CA) while keeping full verification.
             self.xmpp.ca_certs = Path(settings.xmpp_ca_file).expanduser()
+            # The file may hold the server's own certificate (pinned on first
+            # use by `xmpp_mcp setup`), which is not self-signed: accept it as
+            # a trust anchor. Hostname and expiry checks stay on.
+            self.xmpp.ssl_context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
 
         if settings.xmpp_tls_insecure:
             logger.warning("XMPP_TLS_INSECURE is set — TLS certificate checks disabled")

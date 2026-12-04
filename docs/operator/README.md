@@ -35,6 +35,11 @@ throw-away accounts and OMEMO identities. Operator mode avoids that:
 
 ## Setup
 
+The easy way: `python -m xmpp_mcp setup --server <domain> --identity "<who>"`
+does all of the steps below, creates the account by in-band registration, pins
+the server certificate, and installs the supervisor ([INSTALL.md](../../INSTALL.md)).
+By hand:
+
 0. Let local sessions message each other without approval prompts: add
    `"crossSessionInbound": "accept"` as a top-level key in your user settings
    (`~/.claude/settings.json`). Otherwise Claude Code may **hold** a message from

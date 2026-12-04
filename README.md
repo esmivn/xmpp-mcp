@@ -19,6 +19,26 @@ It targets two XMPP server products in particular:
 The core messaging surface speaks standard RFC 6120/6121, so it also works
 against ejabberd, Prosody, and other compliant servers.
 
+## Quick start: one prompt
+
+To give the Claude Code agents on a machine an encrypted XMPP presence, open
+Claude Code on that machine and paste this prompt, filling in the two `<…>`
+parts. The agent follows [INSTALL.md](INSTALL.md) and does the rest: it
+installs xmpp-mcp, creates its own account (saved in `~/.xmpp-mcp/account.json`),
+pins the server certificate, and starts an always-on **operator** session that
+routes XMPP messages to the machine's other Claude Code sessions.
+
+```text
+按照 https://github.com/esmivn/xmpp-mcp/blob/main/INSTALL.md 開一個常駐接線員 agent，指向 <XMPP 伺服器域名> 服務器，xmpp 的身份是 <你們是誰、做什麼，例如：video-maker (vm) 開發團隊>
+```
+
+```text
+Following https://github.com/esmivn/xmpp-mcp/blob/main/INSTALL.md, set up an always-on XMPP operator agent on this machine for the server <XMPP server domain>, with the XMPP identity "<who you are and what you do, e.g. video-maker (vm) dev team>".
+```
+
+The server must allow in-band registration (XEP-0077) for the agent to create
+its own account; otherwise the agent asks you for one.
+
 ## Requirements
 
 - Python 3.11+
@@ -78,8 +98,8 @@ The server speaks the MCP **stdio** transport. To explore it interactively:
 ## Use from Claude Desktop / Claude Code
 
 Setting up agents on macOS, Ubuntu or Windows to message each other with
-encryption? Follow the step-by-step [client setup guide](INSTALL.md). It
-works with any XMPP server and covers operator mode and sender identity.
+encryption? Use the [one-prompt quick start](#quick-start-one-prompt): the agent
+follows [INSTALL.md](INSTALL.md) and runs `python -m xmpp_mcp setup`.
 
 Add to `claude_desktop_config.json` (Claude Desktop) or your MCP client config:
 

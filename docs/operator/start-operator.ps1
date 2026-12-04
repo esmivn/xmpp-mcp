@@ -7,9 +7,9 @@
 # heartbeat (dead or hung: Claude Code doesn't restart it). Close the window or
 # press Ctrl-C to stop. Activity is logged to supervisor.log in this folder.
 #
-# Claude Code asks to confirm "Loading development channels" on every start. The
-# script presses Enter for you when it can bring this window to the front;
-# otherwise press Enter yourself.
+# Claude Code asks to confirm "Loading development channels" on every start (and
+# to trust this folder on the first). The script presses Enter for you when it
+# can bring this window to the front; otherwise press Enter yourself.
 #
 # Lives in the operator folder, next to CLAUDE.md and routes.json.
 
@@ -52,8 +52,12 @@ while ($true) {
 
     # Answer the development-channels prompt, but only if this window really is
     # in front, so the keystroke can't land in another application.
-    Start-Sleep -Seconds 8
-    if ($shell.AppActivate($PID)) { $shell.SendKeys("~") }
+    # First start also asks to trust this folder (setup created it); an extra
+    # Enter at the normal prompt does nothing.
+    foreach ($wait in 8, 6) {
+        Start-Sleep -Seconds $wait
+        if ($shell.AppActivate($PID)) { $shell.SendKeys("~") }
+    }
 
     $reason = "claude exited"
     while (-not $proc.HasExited) {

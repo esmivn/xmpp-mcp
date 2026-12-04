@@ -79,6 +79,19 @@ press_enter() {
   fi
 }
 
+press_down() {
+  if [ "$MUX" = tmux ]; then
+    tmux send-keys -t "$NAME" Down
+  else
+    screen -S "$NAME" -p 0 -X stuff $'\033[B'
+  fi
+}
+
+# In a menu the highlighted option has a marker (e.g. ❯) before its text.
+yes_trust_selected() {
+  screen_text | LC_ALL=C grep -Eq '^[[:space:]]*[^[:space:]]+[[:space:]]+(1\. )?Yes, I trust this folder'
+}
+
 stop_session() {
   if [ "$MUX" = tmux ]; then tmux kill-session -t "$NAME" 2>/dev/null; else screen -S "$NAME" -X quit 2>/dev/null; fi
   # The multiplexer hangs up on claude, which ends its xmpp-mcp child. Give it a
@@ -115,21 +128,36 @@ start_session() {
   else
     screen -dmS "$NAME" "${CMD[@]}"
   fi
-  # Claude Code asks to confirm "Loading development channels" on every start.
-  # The channel is your own local xmpp-mcp server, so answer it here; that is
-  # what lets the operator start (and restart) unattended.
-  local _
-  for _ in $(seq 1 60); do
+  # Claude Code asks two questions this script answers, so the operator starts
+  # (and restarts) unattended:
+  #  * "trust this folder": first start only. This is the operator folder that
+  #    setup created (CLAUDE.md, routes.json, this script);
+  #  * "Loading development channels": every start. The channel is your own
+  #    local xmpp-mcp server.
+  local _ trusted=0
+  for _ in $(seq 1 90); do
     sleep 1
     case "$(screen_text)" in
       *"Loading development channels"*) press_enter; return 0 ;;
       *"trust this folder"*)
-        echo "First start: attach ($SELF) and trust the folder once." >&2
-        log "waiting for 'trust this folder' (first start)"
-        return 0 ;;
+        # The menu may default to "No, exit": move to "Yes" before confirming.
+        if [ "$trusted" = 0 ]; then
+          local tries
+          for tries in 1 2 3; do
+            yes_trust_selected && break
+            press_down; sleep 1
+          done
+          if yes_trust_selected; then
+            press_enter; trusted=1
+            log "first start: accepted 'trust this folder' for $PWD"
+          else
+            log "first start: could not select 'Yes, I trust this folder'; attach ($SELF) and confirm it"
+            return 0
+          fi
+        fi ;;
     esac
   done
-  log "start: no development-channels prompt seen within 60s"
+  log "start: no development-channels prompt seen within 90s"
 }
 
 restart_session() {
@@ -145,9 +173,6 @@ ensure() {
     start_session
     return
   fi
-  case "$(screen_text)" in
-    *"trust this folder"*) return ;;  # first start, waiting for the user
-  esac
   local now beat started restarted last age
   now=$(date +%s)
   beat=$(mtime "$BEAT")

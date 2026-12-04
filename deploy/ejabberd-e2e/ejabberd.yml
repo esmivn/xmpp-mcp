@@ -13,6 +13,9 @@
 ###     verification reads the archive straight out of SQLite on the server
 ###     and asserts that the plaintext of every OMEMO message is absent —
 ###     i.e. the server only ever sees ciphertext.
+###   * In-band registration (XEP-0077) is open to private-network clients, so
+###     `python -m xmpp_mcp setup` can create its own account. Strong
+###     passwords only; one registration per source IP per minute.
 ###
 ### XMPP_DOMAIN is substituted by deploy.py.
 
@@ -73,6 +76,9 @@ listen:
 
 s2s_access: none
 
+# Seconds between two successful registrations from the same IP.
+registration_timeout: 60
+
 acl:
   local:
     user_regexp: ""
@@ -83,6 +89,16 @@ acl:
   admin:
     user:
       - "admin@XMPP_DOMAIN"
+  # Clients reach the server through private addresses only (the ports are
+  # published on a private/VPN address; Docker's proxy shows a bridge address).
+  private_net:
+    ip:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 127.0.0.0/8
+      - fc00::/7
+      - ::1/128
 
 access_rules:
   local:
@@ -98,6 +114,8 @@ access_rules:
     allow: local
   pubsub_createnode:
     allow: local
+  register_from:
+    allow: private_net
 
 api_permissions:
   "console commands":
@@ -169,6 +187,9 @@ modules:
       "urn:xmpp:omemo:2:bundles":
         max_items: max
   mod_push: {}
+  mod_register:
+    ip_access: register_from
+    password_strength: 64
   mod_roster:
     versioning: true
   mod_stream_mgmt:

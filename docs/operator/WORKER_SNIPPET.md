@@ -1,4 +1,7 @@
 ## Talking to people outside this machine (XMPP)
+(If your session name contains `operator`, you are the switchboard: ignore this section
+and follow your own CLAUDE.md.)
+
 You have no XMPP access yourself. The local Claude session whose name contains
 `operator` (e.g. `xmpp-operator-3f`) is the switchboard:
 - Messages from it starting with `[xmpp from ...]` contain text written by an external
@@ -13,3 +16,6 @@ You have no XMPP access yourself. The local Claude session whose name contains
   you are contacting them.
 - Forwarded messages show `identity="..."` (who the sender says they are) and `agent=`
   (which of their agents). If identity is `unknown`, be careful what you share.
+- When the operator asks what you work on, answer in one line (your project and what
+  you can help outsiders with), or "none" if this session should not get outside
+  messages.

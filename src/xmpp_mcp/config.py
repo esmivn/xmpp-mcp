@@ -154,5 +154,22 @@ class Settings(BaseSettings):
 
 
 def load_settings() -> Settings:
-    """Load settings from the environment. Raises if required XMPP_* vars are missing."""
-    return Settings()  # type: ignore[call-arg]
+    """Load settings from the environment. Raises if required XMPP_* vars are missing.
+
+    ``XMPP_ACCOUNT_FILE`` (written by ``python -m xmpp_mcp setup``) points to a
+    JSON file whose keys are setting names without the ``xmpp_`` prefix
+    (``jid``, ``password``, ``ca_file``, ...). Environment variables win over it.
+    """
+    import json
+    import os
+    from pathlib import Path
+
+    values: dict[str, object] = {}
+    account_file = os.environ.get("XMPP_ACCOUNT_FILE")
+    if account_file:
+        data = json.loads(Path(account_file).expanduser().read_text())
+        for key, value in data.items():
+            name = f"xmpp_{key}"
+            if name in Settings.model_fields and name.upper() not in os.environ and value is not None:
+                values[name] = value
+    return Settings(**values)  # type: ignore[arg-type]
