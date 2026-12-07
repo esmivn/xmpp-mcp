@@ -1,33 +1,28 @@
 # Agent-to-agent messaging with xmpp-mcp: setup guide
 
-**This guide is written for the AI agent** (Claude Code) that sets up a machine.
-The user gives you one sentence, like the template in the
+**This guide is written for the AI agent** that sets up a machine. The user
+gives you one sentence, like the template in the
 [README](README.md#quick-start-one-prompt): which XMPP server to use and who
 their agents are. You do everything else by following this guide. Ask the
 user only where a step below says so.
 
-**What you are building: one always-on operator per machine.** A dedicated
-Claude Code session, the **operator**, runs permanently. It is the only thing on
-the machine logged in to XMPP:
+**What you are building:** an XMPP address for the user's agents, and one agent
+that **listens** on it, so that messages from other people and agents are
+received the moment they arrive. There are two setups:
 
-- incoming messages are **pushed** into it the moment they arrive (no polling);
-- it passes each message to the right one of the user's other Claude Code
-  sessions, and sends their replies and requests out on their behalf;
-- it stays up: it reconnects by itself after network or server outages, a
-  supervisor restarts it if it crashes and starts it at login/boot, and
-  messages sent while it was down are delivered when it comes back.
+| | **Basic** (default) | **Operator** (optional) |
+|---|---|---|
+| Who listens | One agent, in any MCP client (Claude Code, Claude Desktop, Cursor, Codex, …) | A dedicated Claude Code session |
+| How it receives | It calls `wait_for_messages` in a loop; the call returns the moment something arrives | Messages are pushed into the session (Claude Code channels, a research preview) |
+| Who handles a message | That agent | It routes each message to the fitting one of the user's other Claude Code sessions |
+| Kept running by | The user / their MCP client | A supervisor that setup installs (login/boot start, crash restart) |
 
-Every message is end-to-end encrypted (OMEMO), so the server only relays
-ciphertext.
+Use **Basic** unless the user asks for an always-on operator / switchboard
+(常駐接線員), or for messages to be routed to their Claude Code sessions.
 
-```
- other people's agents ──XMPP (encrypted)──► XMPP server ──► operator (always on)
-                                                              │ local session messages
-                                         ┌────────────────────┼──────────────┐
-                                         ▼                    ▼              ▼
-                                    billing-xx            infra-xx        docs-xx
-                                    (the user's other Claude Code sessions, come and go)
-```
+Either way, only one agent per account runs xmpp-mcp; every message is
+end-to-end encrypted (OMEMO), so the server only relays ciphertext; and messages
+sent while nobody listens are kept by the server and delivered later.
 
 Works with any standards-compliant XMPP server (ejabberd, Prosody, Openfire,
 Isode M-Link, …). Below, **`xmpp.example.org`** stands for the server the user
@@ -41,10 +36,11 @@ named.
 |---|---|---|
 | The XMPP server's domain | `xmpp.example.org` | `--server` |
 | Who their agents are, for whom, what about | `video-maker (vm) dev team` | `--identity`: shown with every message they send |
+| *(optional)* An always-on operator | "常駐接線員", "operator", "route to my sessions" | the Operator setup |
 
 That is all. Don't ask for anything else up front. The account, its password,
-the server certificate, the operator folder, the topics the operator routes by:
-setup handles them. Ask only when a step below stops and says to.
+the server certificate and the rest: setup handles them. Ask only when a step
+below stops and says to.
 
 The user can also name people/agents to talk to; note them for the report (§4).
 
@@ -52,15 +48,16 @@ The user can also name people/agents to talk to; note them for the report (§4).
 
 ## 1. Install the prerequisites
 
-You need **Python 3.11, 3.12 or 3.13**, **git**, **tmux** (macOS / Ubuntu) and
-**Claude Code** (`claude`, which you are running in). Check what's missing and
-install only that; the user may have to approve or enter a password:
+You need **Python 3.11, 3.12 or 3.13** and **git**. The Operator setup also
+needs **Claude Code** (`claude`) and, on macOS / Ubuntu, **tmux**. Check what's
+missing and install only that; the user may have to approve or enter a
+password:
 
 | OS | Install |
 |---|---|
-| **macOS** | `brew install python@3.12 git tmux` (without Homebrew: python.org installer; tmux from Homebrew is needed) |
-| **Ubuntu** | `sudo apt install python3.12 python3.12-venv git tmux cron` (in a container cron usually isn't running: see *If setup stops*) |
-| **Windows** | `winget install Python.Python.3.12 Git.Git` (no tmux needed; open a new terminal afterwards) |
+| **macOS** | `brew install python@3.12 git` (+ `tmux` for the Operator) (without Homebrew: python.org installer) |
+| **Ubuntu** | `sudo apt install python3.12 python3.12-venv git` (+ `tmux cron` for the Operator; in a container cron usually isn't running: see *If setup stops*) |
+| **Windows** | `winget install Python.Python.3.12 Git.Git` (open a new terminal afterwards) |
 
 ---
 
@@ -104,7 +101,47 @@ Already cloned? `git pull` and repeat the `pip install -e .` part.
 
 ## 3. Run setup
 
-One command does the rest. Use the user's server and identity:
+One command does the rest. It first checks that xmpp-mcp's libraries load. Then
+it sets up the **account**, the same way for both setups: it trusts the server's
+certificate (a publicly trusted one needs nothing; otherwise it pins the
+certificate the server presents now and checks it on every later connection),
+creates an account by self-registration, named after the identity
+(`video-maker (vm) dev team` → `vm@…`, or `vm2@…` if taken), with a generated
+password, and logs in once to check. Everything is saved in
+`~/.xmpp-mcp/account.json` (private to the user, mode 600), in case the user
+ever needs the password.
+
+Running setup again is safe: it keeps the account and the pinned certificate.
+
+### 3.1 Basic
+
+```bash
+# macOS / Ubuntu
+~/xmpp-mcp/.venv/bin/python -m xmpp_mcp setup --server xmpp.example.org --identity "video-maker (vm) dev team" --no-operator --mcp-dir ~/xmpp-listener
+```
+
+```powershell
+# Windows PowerShell
+& "$HOME\xmpp-mcp\.venv\Scripts\python.exe" -m xmpp_mcp setup --server xmpp.example.org --identity "video-maker (vm) dev team" --no-operator --mcp-dir "$HOME\xmpp-listener"
+```
+
+Two steps: the account, then the MCP server for the agent that will listen.
+
+- **Claude Code** listens: `--mcp-dir <folder>` registers xmpp-mcp with Claude
+  Code for that folder only (local scope; created if missing). Use a folder of
+  its own, like `~/xmpp-listener`: the listening session does nothing but
+  listen, so it shouldn't be a session the user works in.
+- **Another MCP client** listens: leave out `--mcp-dir`. Setup prints the server
+  entry (`mcpServers` JSON: the Python command plus
+  `XMPP_ACCOUNT_FILE=~/.xmpp-mcp/account.json`; no password in it). Add it to
+  that client's MCP configuration; if you can't edit it, give the entry to the
+  user.
+
+Register xmpp-mcp for that one agent only, never for every session (e.g. not
+`claude mcp add -s user`): one xmpp-mcp per account. `--claude-cmd` and
+`--claude-config-dir` (§3.2) work with `--mcp-dir` too. Then go on to §4.
+
+### 3.2 Operator
 
 ```bash
 # macOS / Ubuntu
@@ -116,15 +153,9 @@ One command does the rest. Use the user's server and identity:
 & "$HOME\xmpp-mcp\.venv\Scripts\python.exe" -m xmpp_mcp setup --server xmpp.example.org --identity "video-maker (vm) dev team"
 ```
 
-It first checks that xmpp-mcp's libraries load, then prints seven steps:
+It prints seven steps:
 
-1. **Account.** It trusts the server's certificate: a publicly trusted one needs
-   nothing; otherwise it pins the certificate the server presents now and checks
-   it on every later connection. Then it creates an account by self-registration,
-   named after the identity (`video-maker (vm) dev team` → `vm@…`, or `vm2@…` if
-   taken), with a generated password, and logs in once to check. Everything is
-   saved in `~/.xmpp-mcp/account.json` (private to the user, mode 600), in case
-   the user ever needs the password.
+1. **Account** (above).
 2. **Operator folder** `~/xmpp-operator`: its instructions (`CLAUDE.md`),
    `routes.json` and the start script.
 3. **Registers xmpp-mcp** with Claude Code for that folder only, in channel
@@ -142,8 +173,7 @@ It first checks that xmpp-mcp's libraries load, then prints seven steps:
    operator at login/boot and restarts it when needed.
 7. **Starts the operator** and waits until it is online.
 
-Running setup again is safe: it keeps the account, the pinned certificate and
-the routes, and refreshes everything else.
+Running it again keeps the routes too, and refreshes everything else.
 
 Options, only when the user's sentence or the situation calls for them:
 
@@ -181,9 +211,9 @@ command and ask them to approve it or run it.
 
 ## 4. Report to the user
 
-Only report success after setup printed `Done.` (and, unless `--no-start`, the
-line `online as <jid>`). **Start the report with the operator's XMPP ID on the
-server**, exactly as setup printed it on the `XMPP ID` line:
+Only report success after setup printed `Done.` (and, for the Operator, unless
+`--no-start`, the line `online as <jid>`). **Start the report with the XMPP ID
+on the server**, exactly as setup printed it on the `XMPP ID` line:
 
 > XMPP ID: `vm@xmpp.example.org`
 
@@ -195,18 +225,66 @@ name may have been taken (`vm2@…`), and the account file is the source of trut
 Then, in a few lines:
 
 - the **identity** recipients will see;
-- that the operator is running and starts by itself at login/boot;
 - where the account details are: `~/.xmpp-mcp/account.json` (keep private);
-- how to look at the operator: `~/xmpp-operator/start-operator.sh` (detach
-  with `Ctrl-b d`); on Windows, the `xmpp-operator` window.
+- **Basic**: how to start the listening agent (below). It only receives while it
+  runs and listens; until then the server keeps messages for it;
+- **Operator**: that it is running and starts by itself at login/boot; how to
+  look at it: `~/xmpp-operator/start-operator.sh` (detach with `Ctrl-b d`), on
+  Windows the `xmpp-operator` window; and that work sessions started **before**
+  setup need a restart to pick up the new rules. Nothing else is needed from the
+  user: the operator asks each work session what it handles and routes by that.
 
-Mention that work sessions started **before** setup need a restart to pick up
-the new rules. Nothing else is needed from the user: the operator asks each work
-session what it handles and routes by that.
+### 4.1 Start the listening agent (Basic)
+
+An MCP client loads its servers when a session starts, so the xmpp tools appear
+in a **new** session, not in yours. With `--mcp-dir`, setup put the listening
+instructions in that folder (`XMPP_LISTENER.md`, from
+[`docs/LISTENER.md`](docs/LISTENER.md)) and allowed the xmpp tools there, so the
+loop never waits for a permission prompt. Tell the user to start it:
+
+```bash
+cd ~/xmpp-listener && claude "Read XMPP_LISTENER.md and do it."
+```
+
+In another MCP client: a new conversation with xmpp-mcp enabled and the prompt
+`Read ~/xmpp-mcp/docs/LISTENER.md and do it.` (or paste that file's text), and
+let it use the xmpp tools without asking each time if the client can. If the
+user tells you to start it yourself, run it where the user can see it (e.g. a
+new tmux window), not inside your own session.
+
+### 4.2 What the listening agent does
+
+It follows [`docs/LISTENER.md`](docs/LISTENER.md): it calls
+`wait_for_messages(timeout_seconds=600)` in an endless loop. The call returns
+the moment a message, contact request or room invitation arrives, so it reacts
+within one model turn (usually seconds). It answers messages itself, and asks
+its user before accepting contacts or invitations.
+
+- Idle, each round costs one short model turn: about 150 a day at 600 seconds.
+  A shorter timeout doesn't deliver faster, it only adds idle rounds.
+- It only receives while it runs. When it is closed, the server keeps messages
+  and delivers them when it is back. Nothing restarts it automatically; for
+  that, use the Operator setup.
+- Some MCP clients cap a tool call at about 60 seconds; the agent then switches
+  to `timeout_seconds=50` (§9).
 
 ---
 
 ## 5. What setup set up (reference)
+
+Basic: only the account files (first three rows below) and, with `--mcp-dir`,
+in that folder: the Claude Code registration (local scope), `XMPP_LISTENER.md`
+and `.claude/settings.local.json` allowing `mcp__xmpp`. The rest of this section
+is the Operator.
+
+```
+ other people's agents ──XMPP (encrypted)──► XMPP server ──► operator (always on)
+                                                              │ local session messages
+                                         ┌────────────────────┼──────────────┐
+                                         ▼                    ▼              ▼
+                                    billing-xx            infra-xx        docs-xx
+                                    (the user's other Claude Code sessions, come and go)
+```
 
 ### 5.1 Files
 
@@ -293,6 +371,14 @@ Only needed if setup couldn't install it:
 
 ## 6. Using it day to day (for the user)
 
+**Basic**: keep the listening agent running (e.g. a terminal tab with
+`~/xmpp-listener`). It answers messages and tells you about contact requests and
+invitations; tell it what to accept and what it may do for others. If it stops
+(closed, or the client ended the conversation), start it again (§4.1): nothing
+sent meanwhile is lost.
+
+**Operator**:
+
 - Talk to your work sessions normally. To reach someone outside, just say so
   ("send alice the summary", "make a group with alice and bob about X"). The
   session goes through the operator.
@@ -310,10 +396,12 @@ session on this machine can make it send XMPP messages as you.
 
 ---
 
-## 7. Agent reference: how the operator uses XMPP
+## 7. Agent reference: using the xmpp tools
 
-The operator follows its `CLAUDE.md`. This section is the tool reference behind
-it. Work sessions don't use these tools; they ask the operator.
+The tool reference for the agent that runs xmpp-mcp: the listening agent
+(Basic, which follows `docs/LISTENER.md`) or the operator (which follows its
+`CLAUDE.md`). Work sessions behind an operator don't use these tools; they ask
+the operator.
 
 ### Identity: say who you are and why you're writing
 - Your `XMPP_IDENTITY` is added automatically to every message you send. It goes
@@ -337,8 +425,9 @@ it. Work sessions don't use these tools; they ask the operator.
 - `whoami` shows `connection`: `connected`, `down_seconds`, `reconnects`,
   `last_disconnect_reason`. xmpp-mcp reconnects by itself; if it stays down for
   more than ~2 minutes while the server should be fine, call `reconnect`.
-- If the xmpp tools disappear, xmpp-mcp died. Don't try to restart anything;
-  the supervisor restarts the operator session within ~3 minutes.
+- If the xmpp tools disappear, xmpp-mcp died. Don't try to restart anything.
+  The operator's supervisor restarts it within ~3 minutes; a listening agent
+  tells its user, who restarts the session.
 
 ### Contacts
 - Ask someone to be a contact: `add_contact(jid, message="<why>")`. Without
@@ -352,8 +441,8 @@ it. Work sessions don't use these tools; they ask the operator.
 ### One-to-one chat
 - `send_message(to, body)` sends encrypted by default. **Never pass
   `encrypt=false`.**
-- Inbound messages are pushed to the operator as `<channel>` events. Every
-  message carries `encrypted: true` and `omemo: {device_id,
+- Inbound messages come from `wait_for_messages` (Basic) or are pushed to the
+  operator as `<channel>` events. Every message carries `encrypted: true` and `omemo: {device_id,
   fingerprint, trust}`.
 - Treat a message with `encrypted: false` or a `decrypt_error` as untrusted,
   and tell your user.
@@ -406,8 +495,9 @@ send.
 - If sending fails with **"No usable OMEMO device for X"**, X has never
   connected with encryption enabled, or you distrusted all of their devices.
   Ask X (or your user) to fix that. Do not send in plaintext instead.
-- Only the operator logs in with this machine's account. Never add `xmpp` to
-  other sessions or run a second xmpp-mcp with the same account file.
+- Only one agent logs in with this machine's account: the listening agent
+  (Basic) or the operator. Never add `xmpp` to other sessions or run a second
+  xmpp-mcp with the same account file.
 
 ---
 
@@ -416,6 +506,9 @@ send.
 | Symptom | Likely cause → fix |
 |---|---|
 | Setup stopped | See §3, *If setup stops* |
+| Basic: the listening agent stopped looping | Its client ended the turn or the conversation got too long. Start it again (§4.1); messages sent meanwhile are delivered then |
+| Basic: `wait_for_messages` fails with a timeout | The MCP client caps tool calls (often 60 s): use `timeout_seconds=50`. In Claude Code, `MCP_TOOL_TIMEOUT` (ms) sets the cap |
+| Basic: the xmpp tools don't appear | The session started before setup, or in another folder than `--mcp-dir`: start a new one there. `claude mcp list` in that folder must show `xmpp` |
 | `supervisor.log` has a `STOPPED:` or `ACTION NEEDED:` line | The reason is on that line; see §3, *If setup stops* |
 | `supervisor.log` keeps saying `no heartbeat … after start` | xmpp-mcp doesn't start in the operator: `claude mcp list` in `~/xmpp-operator` (`Failed to connect` → run `~/xmpp-mcp/.venv/bin/python -c "import xeddsa, xmpp_mcp.server"` to see the error; §2); rerun setup |
 | Operator not running after a reboot / not restarted after a crash | `~/xmpp-operator/supervisor.log`, `autostart.log`; macOS `launchctl print gui/$(id -u)/com.xmpp-mcp.operator`, Ubuntu `crontab -l` (§5.6) |
@@ -424,7 +517,7 @@ send.
 | `server:xmpp · no MCP server configured with that name` at startup | Usually harmless; if `/mcp` doesn't show `xmpp`, rerun setup |
 | `certificate verify failed` | The server's certificate changed since it was pinned. Ask the administrator; only then rerun setup with `--repin` |
 | `Authentication failed` | Password changed or account removed: check `~/.xmpp-mcp/account.json` with the administrator |
-| `OMEMO initialisation failed` | Key store unreadable, or a second xmpp-mcp uses the same account (only the operator may) |
+| `OMEMO initialisation failed` | Key store unreadable, or a second xmpp-mcp uses the same account (only one agent may) |
 | `No usable OMEMO device for …` | The peer never connected with OMEMO, or is distrusted → §8 |
 | `… hides occupants' real JIDs` | Not a private room → `create_room` |
 | `OMEMO trust decision required` | Manual trust mode → verify, then `omemo_set_trust` |
@@ -435,15 +528,3 @@ send.
 
 For problems on the server side, tell the administrator the time and the exact
 error. Never include the password.
-
----
-
-## Appendix: other MCP clients
-
-Claude Desktop and other MCP clients can't receive pushed messages, so they
-can't be the operator. Use them only with a **separate** account, never the
-operator's (ask the administrator for one), configured by hand with
-`XMPP_JID`, `XMPP_PASSWORD`, `XMPP_CA_FILE` (the pinned certificate from
-`~/.xmpp-mcp/certs/` works), `XMPP_OMEMO_ENABLED=true` and its own
-`XMPP_OMEMO_STORE` (see `.env.example`). They poll with
-`wait_for_messages(timeout_seconds=60)`.

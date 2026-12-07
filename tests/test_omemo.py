@@ -278,6 +278,32 @@ async def test_contact_requests_queue_when_not_auto_authorized() -> None:
     assert [r["jid"] for r in client.list_contact_requests()] == ["eve@xmpp.test"]
 
 
+async def test_contact_request_ends_an_unfiltered_wait_once() -> None:
+    client = XMPPClient(_settings(xmpp_auto_authorize=False))
+
+    def request(who: str) -> None:
+        pres = client.xmpp.make_presence(pto="bot@xmpp.test", pfrom=f"{who}/r", ptype="subscribe")
+        client._on_subscription_request(pres)
+
+    async def later() -> None:
+        await asyncio.sleep(0.05)
+        request("eve@xmpp.test")
+
+    asyncio.create_task(later())
+    t0 = asyncio.get_running_loop().time()
+    assert await client.wait_for_messages(5, wake_on_events=True) == []
+    assert asyncio.get_running_loop().time() - t0 < 1
+    assert [(e["kind"], e["jid"]) for e in client.take_events()] == [("contact_request", "eve@xmpp.test")]
+    assert client.take_events() == []
+    # Arrived between two waits: the next wait returns at once.
+    request("frank@xmpp.test")
+    assert await client.wait_for_messages(5, wake_on_events=True) == []
+    assert [e["jid"] for e in client.take_events()] == ["frank@xmpp.test"]
+    # A filtered wait (one conversation) isn't interrupted by it.
+    request("gina@xmpp.test")
+    assert await client.wait_for_messages(0.05, from_jid="alice@xmpp.test") == []
+
+
 async def test_auto_authorize_default_does_not_queue() -> None:
     client = XMPPClient(_settings())
     pres = client.xmpp.make_presence(pto="bot@xmpp.test", pfrom="eve@xmpp.test/r", ptype="subscribe")

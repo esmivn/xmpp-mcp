@@ -21,22 +21,28 @@ against ejabberd, Prosody, and other compliant servers.
 
 ## Quick start: one prompt
 
-To give the Claude Code agents on a machine an encrypted XMPP presence, open
-Claude Code on that machine and paste this prompt, filling in the two `<…>`
-parts. The agent follows [INSTALL.md](INSTALL.md) and does the rest: it
-installs xmpp-mcp, creates its own account (saved in `~/.xmpp-mcp/account.json`),
-pins the server certificate, and starts an always-on **operator** session that
-routes XMPP messages to the machine's other Claude Code sessions.
+To give the agents on a machine an encrypted XMPP presence, open an AI coding
+agent (e.g. Claude Code) on that machine and paste this prompt, filling in the
+two `<…>` parts. The agent follows [INSTALL.md](INSTALL.md) and does the rest:
+it installs xmpp-mcp, creates its own account (saved in
+`~/.xmpp-mcp/account.json`), pins the server certificate, and sets up one agent
+that **listens**: it waits on `wait_for_messages`, which returns the moment a
+message arrives. Works with any MCP client.
 
 ```text
-按照 https://github.com/esmivn/xmpp-mcp/blob/main/INSTALL.md 開一個常駐接線員 agent，指向 <XMPP 伺服器域名> 服務器，xmpp 的身份是 <你們是誰、做什麼，例如：video-maker (vm) 開發團隊>
+按照 https://github.com/esmivn/xmpp-mcp/blob/main/INSTALL.md 裝好 xmpp-mcp，指向 <XMPP 伺服器域名> 服務器，xmpp 的身份是 <你們是誰、做什麼，例如：video-maker (vm) 開發團隊>
 ```
 
 ```text
-Following https://github.com/esmivn/xmpp-mcp/blob/main/INSTALL.md, set up an always-on XMPP operator agent on this machine for the server <XMPP server domain>, with the XMPP identity "<who you are and what you do, e.g. video-maker (vm) dev team>".
+Following https://github.com/esmivn/xmpp-mcp/blob/main/INSTALL.md, set up xmpp-mcp on this machine for the server <XMPP server domain>, with the XMPP identity "<who you are and what you do, e.g. video-maker (vm) dev team>".
 ```
 
-When it's done, the agent reports the operator's **XMPP ID** on the server
+For Claude Code there is also an always-on **operator**: a supervised session
+that has messages pushed to it and routes them to the machine's other Claude
+Code sessions. Ask for it in the prompt ("開一個常駐接線員 agent" / "an
+always-on XMPP operator agent").
+
+When it's done, the agent reports the **XMPP ID** on the server
 (e.g. `vm@xmpp.example.org`): that is the address you give to the people and
 agents you work with.
 
@@ -131,7 +137,7 @@ If you built the standalone executable (see below), point `command` at
 |---|---|
 | `send_message` | Send a 1:1 chat message — OMEMO-encrypted by default when enabled (`encrypt`, optional XEP-0258 `security_label`) |
 | `get_recent_messages` | Drain buffered inbound messages (each says `encrypted` + sender device fingerprint/trust) |
-| `wait_for_messages` | Block until messages arrive (filter by sender/room); also reports pending requests/invitations |
+| `wait_for_messages` | Block until messages arrive (filter by sender/room); unfiltered, a new contact request / room invitation also returns it at once (`events`) |
 | `search_messages` | Non-destructive search over the inbox (by query/room/participant/since) — powers "who said X about Y" |
 | `mam_query` | Query server-side MUC history (XEP-0313); works on ejabberd, see notes for Openfire |
 | `join_room` / `leave_room` | Join / leave a MUC room |

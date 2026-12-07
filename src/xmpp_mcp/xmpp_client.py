@@ -128,6 +128,9 @@ class XMPPClient:
         self._granted_by_invite: set[tuple[str, str]] = set()
         # Pulsed whenever something an agent may be waiting for arrives.
         self._activity = asyncio.Event()
+        # Contact requests / room invitations / declines not yet returned by
+        # wait_for_messages: they end a wait as promptly as a message does.
+        self._new_events: deque[dict[str, Any]] = deque(maxlen=100)
         # Callbacks ``(kind, record)`` fired for every inbound event — used by
         # the Claude Code channel to push events into a live session.
         self._listeners: list[Any] = []
@@ -570,6 +573,8 @@ class XMPPClient:
 
     def _notify_activity(self, kind: str, record: dict[str, Any]) -> None:
         """Wake every ``wait_for_activity`` caller and inform listeners."""
+        if kind != "message":
+            self._new_events.append({"kind": kind, **record})
         self._activity.set()
         self._activity = asyncio.Event()
         for cb in self._listeners:
@@ -586,19 +591,30 @@ class XMPPClient:
         except asyncio.TimeoutError:
             return False
 
+    def take_events(self) -> list[dict[str, Any]]:
+        """Contact requests, room invitations and invitation declines that
+        arrived since the last call (each record carries its ``kind``)."""
+        events = list(self._new_events)
+        self._new_events.clear()
+        return events
+
     async def wait_for_messages(
         self,
         timeout: float,
         from_jid: str | None = None,
         room: str | None = None,
         limit: int = 20,
+        wake_on_events: bool = False,
     ) -> list[dict[str, Any]]:
-        """Drain matching messages, waiting up to ``timeout`` s for the first one."""
+        """Drain matching messages, waiting up to ``timeout`` s for the first one.
+        With ``wake_on_events`` it also returns (possibly empty) as soon as a
+        contact request / room invitation / decline is waiting in
+        :meth:`take_events`."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while True:
             got = self.drain_inbox(from_jid=from_jid, room=room, limit=limit)
-            if got:
+            if got or (wake_on_events and self._new_events):
                 return got
             remaining = deadline - loop.time()
             if remaining <= 0:

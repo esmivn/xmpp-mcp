@@ -161,23 +161,32 @@ def register(mcp: FastMCP) -> None:
             int, Field(description="Maximum number of messages to return", ge=1, le=200)
         ] = 20,
     ) -> dict[str, Any]:
-        """Block until new inbound messages arrive (or the timeout passes), then return them.
+        """Block until something new arrives (or the timeout passes), then return it.
 
-        Like `get_recent_messages` (messages are removed from the buffer once
-        returned) but waits instead of returning empty — the efficient way for
-        an agent to hold a conversation. The response also reports pending
-        contact requests and room invitations, so one call covers "anything
-        new for me?".
+        This is how an agent receives messages promptly: call it in a loop with
+        a long timeout (e.g. 600). It returns the moment a message arrives, so
+        the timeout only decides how often an idle loop comes back empty.
+
+        Messages are removed from the buffer once returned (like
+        `get_recent_messages`). Without filters, a new contact request, room
+        invitation or decline of our invitation also ends the wait; those are
+        listed in `events` (each with its `kind`) exactly once. The response
+        also lists everything still pending, so one call covers "anything new
+        for me?".
         """
         xmpp = get_xmpp(ctx)
+        unfiltered = from_jid is None and room is None
         messages = await xmpp.wait_for_messages(
-            timeout_seconds, from_jid=from_jid, room=room, limit=limit
+            timeout_seconds, from_jid=from_jid, room=room, limit=limit,
+            wake_on_events=unfiltered,
         )
+        events = xmpp.take_events() if unfiltered else []
         invites = xmpp.list_room_invitations()
         return {
             "count": len(messages),
             "messages": messages,
-            "timed_out": not messages,
+            "events": events,
+            "timed_out": not messages and not events,
             "pending_contact_requests": xmpp.list_contact_requests(),
             "pending_room_invitations": invites["invitations"],
         }

@@ -539,7 +539,11 @@ def _claude_env(config_dir: Path | None) -> dict[str, str]:
 def register_mcp(
     op: Path, account_file: Path, log: Any,
     launcher: list[str] | None = None, config_dir: Path | None = None,
+    channel: bool = True,
 ) -> None:
+    """Register xmpp-mcp for one folder (Claude Code, local scope): the
+    operator folder in channel mode, or (``channel=False``) the folder of an
+    agent that listens with wait_for_messages."""
     claude = _claude(launcher)
     env = _claude_env(config_dir)
 
@@ -551,15 +555,25 @@ def register_mcp(
         run("remove", "xmpp", "-s", "user")
         log("removed a user-scope `xmpp` registration (only the operator may log in)")
     run("remove", "xmpp", "-s", "local")
-    added = run(
-        "add", "xmpp", "-s", "local",
-        "-e", f"XMPP_ACCOUNT_FILE={account_file}",
-        "-e", "XMPP_CHANNEL=true",
-        "--", sys.executable, "-m", "xmpp_mcp",
-    )
+    env_args = ["-e", f"XMPP_ACCOUNT_FILE={account_file}"]
+    if channel:
+        env_args += ["-e", "XMPP_CHANNEL=true"]
+    added = run("add", "xmpp", "-s", "local", *env_args, "--", sys.executable, "-m", "xmpp_mcp")
     if added.returncode != 0:
         raise SetupError(f"`claude mcp add` failed: {(added.stderr or added.stdout).strip()}")
-    log("registered xmpp-mcp for the operator folder (Claude Code, local scope, channel mode)")
+    if channel:
+        log("registered xmpp-mcp for the operator folder (Claude Code, local scope, channel mode)")
+    else:
+        log(f"registered xmpp-mcp for {op} (Claude Code, local scope)")
+
+
+def mcp_client_config(account_file: Path) -> dict[str, Any]:
+    """The MCP server entry for any MCP client (the usual `mcpServers` JSON)."""
+    return {"mcpServers": {"xmpp": {
+        "command": sys.executable,
+        "args": ["-m", "xmpp_mcp"],
+        "env": {"XMPP_ACCOUNT_FILE": str(account_file)},
+    }}}
 
 
 def allow_session_messages(log: Any, config_dir: Path | None = None) -> None:
@@ -742,6 +756,58 @@ def wait_for_operator(op: Path, timeout: float, log: Any, log_offset: int = 0) -
 # --- CLI -------------------------------------------------------------------------
 
 
+LISTENER_FILE = "XMPP_LISTENER.md"
+
+
+def prepare_listener_dir(folder: Path, log: Any) -> None:
+    """The listening agent's instructions (docs/LISTENER.md) in its folder, and
+    the xmpp tools allowed there, so its wait_for_messages loop never stops at
+    a permission prompt. Only ``mcp__xmpp`` and only in this folder."""
+    shutil.copy2(_templates().parent / "LISTENER.md", folder / LISTENER_FILE)
+    path = folder / ".claude" / "settings.local.json"
+    data: dict[str, Any] = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text() or "{}")
+        except json.JSONDecodeError as exc:
+            raise SetupError(f"{path} is not valid JSON ({exc}); fix it and run setup again") from exc
+    allow = data.setdefault("permissions", {}).setdefault("allow", [])
+    if "mcp__xmpp" not in allow:
+        allow.append("mcp__xmpp")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n")
+    log(f"{LISTENER_FILE} and the xmpp tools allowed (only these, only here) in {folder}")
+
+
+def _finish_without_operator(
+    args: argparse.Namespace, account: dict[str, Any], account_file: Path, op: Path,
+    launcher: list[str] | None, config_dir: Path | None, step: Any, log: Any,
+) -> int:
+    step("MCP server for the agent that listens")
+    if args.mcp_dir:
+        folder = _home(args.mcp_dir).resolve()
+        folder.mkdir(parents=True, exist_ok=True)
+        register_mcp(folder, account_file, log, launcher, config_dir, channel=False)
+        prepare_listener_dir(folder, log)
+    else:
+        log("add this server entry to the MCP client of the agent that will listen")
+        log("(only that one agent: one xmpp-mcp per account):")
+        for line in json.dumps(mcp_client_config(account_file), indent=2).splitlines():
+            log("  " + line)
+    if (op / "start-operator.sh").exists() or (op / "start-operator.ps1").exists():
+        log(f"NOTE: an operator from an earlier setup ({op}) uses the same account. Stop it "
+            "and its supervisor (INSTALL.md §5.6): only one xmpp-mcp may run per account")
+    print(
+        "\nDone.\n"
+        f"  XMPP ID      : {account['jid']}   (this agent's address on the server: give it to the people/agents you work with)\n"
+        f"  identity     : {account['identity']}\n"
+        f"  account file : {account_file}   (password inside; keep private)\n"
+        f"  server cert  : SHA-256 {account.get('certificate_sha256')}\n"
+        "  next         : start the listening agent (INSTALL.md §4.1)\n"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="python -m xmpp_mcp setup",
@@ -772,14 +838,27 @@ def main(argv: list[str] | None = None) -> int:
         "--claude-config-dir",
         help="Claude Code config folder the operator uses (default: $CLAUDE_CONFIG_DIR, else ~/.claude)",
     )
+    ap.add_argument(
+        "--no-operator", action="store_true",
+        help="Only the account: no operator, supervisor or session rules. Prints the MCP "
+             "server entry for the client of the agent that will listen (INSTALL.md §3)",
+    )
+    ap.add_argument(
+        "--mcp-dir",
+        help="With --no-operator: register xmpp-mcp with Claude Code for this folder "
+             "(local scope), where the listening agent runs",
+    )
     ap.add_argument("--timeout", type=float, default=240, help="Seconds to wait for the operator to come online")
     args = ap.parse_args(argv)
     args.server = args.server.strip().lower()
+    if args.mcp_dir and not args.no_operator:
+        ap.error("--mcp-dir goes with --no-operator")
 
-    steps = iter(range(1, 8))
+    total = 2 if args.no_operator else 7
+    steps = iter(range(1, total + 1))
 
     def step(title: str) -> None:
-        print(f"[{next(steps)}/7] {title}", flush=True)
+        print(f"[{next(steps)}/{total}] {title}", flush=True)
 
     def log(msg: str) -> None:
         print(f"      {msg}", flush=True)
@@ -800,6 +879,9 @@ def main(argv: list[str] | None = None) -> int:
         account_file = state / ACCOUNT_NAME
         _write_private(account_file, account)
         log(f"account details (with the password) kept in {account_file}")
+
+        if args.no_operator:
+            return _finish_without_operator(args, account, account_file, op, launcher, config_dir, step, log)
 
         step("operator folder")
         prepare_operator_dir(op, log, launcher, config_dir)

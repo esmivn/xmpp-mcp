@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from typing import Any
 
 import pytest
@@ -137,6 +138,7 @@ def test_xmpp_client_listeners_receive_copies() -> None:
     client = XMPPClient.__new__(XMPPClient)  # skip slixmpp setup
     client._activity = asyncio.Event()
     client._listeners = []
+    client._new_events = deque(maxlen=100)
     got: list[tuple[str, dict[str, Any]]] = []
     client.add_listener(lambda kind, rec: got.append((kind, rec)))
     client.add_listener(lambda kind, rec: 1 / 0)  # a failing listener is isolated

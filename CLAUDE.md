@@ -42,7 +42,9 @@ src/xmpp_mcp/
   provision.py           # `python -m xmpp_mcp setup`: TOFU cert pin, XEP-0077
                          #   self-registration, ~/.xmpp-mcp/account.json
                          #   (XMPP_ACCOUNT_FILE), operator folder, claude mcp
-                         #   add, ~/.claude settings/CLAUDE.md, supervisor
+                         #   add, ~/.claude settings/CLAUDE.md, supervisor;
+                         #   --no-operator [--mcp-dir]: Basic setup (account +
+                         #   one listening agent, docs/LISTENER.md)
   tools/
     __init__.py          # CTX_* keys, get_xmpp / get_settings / get_openfire
     messaging.py         # send_message, get_recent_messages, search_messages
@@ -54,6 +56,9 @@ src/xmpp_mcp/
     omemo.py             # omemo_status, omemo_list_devices, omemo_set_trust
     admin.py             # Openfire of_* tools
 
+docs/LISTENER.md         # Basic setup: the listening agent's instructions
+                         #   (wait_for_messages loop); setup copies it to
+                         #   <mcp-dir>/XMPP_LISTENER.md
 docs/operator/           # operator ("switchboard") mode: one channel-mode
                          #   session routes XMPP to local sessions; templates,
                          #   start-operator.sh/.ps1 (keeps it running)
@@ -129,8 +134,11 @@ Notably:
   or `decrypt_error`. Group encryption targets occupants' real JIDs ∪
   owner/admin/member lists (room must be non-anonymous).
 - `wait_for_messages(timeout_seconds, from_jid?, room?)` — blocking drain;
-  the agent-friendly way to converse. Woken by an `asyncio.Event` pulsed on
-  every inbox append / invite / contact request / decline.
+  the agent-friendly way to converse, and the Basic setup's receive loop
+  (`docs/LISTENER.md`, timeout 600). Woken by an `asyncio.Event` pulsed on
+  every inbox append / invite / contact request / decline. Unfiltered, a new
+  contact request / invitation / decline also ends the wait and is returned once
+  in `events` (`XMPPClient._new_events` / `take_events`).
 - Contact requests: `add_contact` sends `subscribe`; with
   `XMPP_AUTO_AUTHORIZE=false` inbound requests queue for
   `list/accept/decline_contact_request`. A reciprocal request (we asked first)

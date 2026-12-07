@@ -381,3 +381,38 @@ def test_launcher_and_config_dir_reach_registration_and_start_script(tmp_path: P
     assert any(c.startswith(f"{cfg} run -- mcp add xmpp -s local -e XMPP_ACCOUNT_FILE=") for c in calls)
     provision.prepare_operator_dir(op, lambda m: None)  # rerun without: back to plain claude
     assert not (op / ".claude-cmd").exists() and not (op / ".claude-config-dir").exists()
+
+
+def test_no_operator_sets_up_only_the_account(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(provision, "check_runtime", lambda: None)
+    account = {"jid": "vm@xmpp.test", "identity": "vm team", "certificate_sha256": "ab"}
+    monkeypatch.setattr(provision, "ensure_account", lambda *a: dict(account))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    record = tmp_path / "calls.txt"
+    fake = bin_dir / "claude"
+    fake.write_text(f'#!/bin/sh\necho "$PWD $*" >> {record}\n[ "$2" = get ] && exit 1\nexit 0\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{provision.os.environ['PATH']}")
+
+    assert provision.main(["--server", "xmpp.test", "--identity", "vm team", "--no-operator"]) == 0
+    out = capsys.readouterr().out
+    assert "[2/2] MCP server for the agent that listens" in out and "XMPP ID      : vm@xmpp.test" in out
+    assert '"XMPP_ACCOUNT_FILE"' in out and "XMPP_CHANNEL" not in out
+    assert not (tmp_path / "xmpp-operator").exists() and not (tmp_path / ".claude").exists()
+    assert not record.exists()
+
+    work = tmp_path / "work"
+    work.mkdir()
+    argv = ["--server", "xmpp.test", "--identity", "vm team", "--no-operator", "--mcp-dir", str(work)]
+    assert provision.main(argv) == 0
+    add = [c for c in record.read_text().splitlines() if " mcp add " in c]
+    assert len(add) == 1 and add[0].startswith(f"{work.resolve()} mcp add xmpp -s local -e XMPP_ACCOUNT_FILE=")
+    assert "XMPP_CHANNEL" not in add[0]
+    assert "wait_for_messages(timeout_seconds=600)" in (work / provision.LISTENER_FILE).read_text()
+    local = work / ".claude" / "settings.local.json"
+    assert json.loads(local.read_text()) == {"permissions": {"allow": ["mcp__xmpp"]}}
+    local.write_text(json.dumps({"permissions": {"allow": ["Bash(ls:*)"]}, "x": 1}))
+    assert provision.main(argv) == 0  # rerun keeps the user's settings
+    assert json.loads(local.read_text()) == {"permissions": {"allow": ["Bash(ls:*)", "mcp__xmpp"]}, "x": 1}
